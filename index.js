@@ -6,29 +6,36 @@
  *
  * Works fully standalone.
  */
+import { isModelOnlyRef, modelOnlyProfiles } from './src/modelOnlyConnections.js';
 import { eventSource, event_types, streamingProcessor } from '../../../../script.js';
 import { getContext } from '../../../extensions.js';
 import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
 import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
 
-import { initFileStore, getSummary as getFileSummary } from './src/fileStore.js';
+import { initFileStore, getSummary as getFileSummary, flushStore, renameChatArchive, deleteChatArchive, getActiveArchiveId } from './src/fileStore.js';
 import {
-    initSettings, getSetting, isEnabled, toggleEnabled, getBatches, getUnprocessedBatches,
-    fullReset, getComprehensiveSummary, markBatchRangeDirty, markBatchesDirtyFrom,
+    initSettings, initializeChatArchive, getSetting, isEnabled, toggleEnabled, getBatches, getUnprocessedBatches,
+    fullReset, getComprehensiveSummary, markBatchRangeDirty, reconcileDeletedMessages,
     getBatchSize, getMessageExclusionCount,
     toggleQuotePin, getPinnedQuotes, getPinnedQuoteCount,
     getBackboneBatches, isComprehensiveSummaryCurrent, isComprehensiveContextCurrent,
 } from './src/storage.js';
 import { processUnprocessedBatches, generateComprehensive } from './src/generator.js';
+import { trimCoveredHistory } from './src/historyTrimming.js';
+import { needsBackboneReview } from './src/memoryPolicy.js';
 import { switchToProfileWithConfirmation, restoreProfileWithConfirmation } from './src/utils.js';
 import {
     applySummarizerPrompt, cleanupSummarizerPrompt, updateSummarizerPromptContent,
     invalidateSummarizerPromptCache, refreshSummarizerPrompt,
-    applyContextArchivesPrompt, updateContextArchivesPromptContent,
+    applyContextArchivesPrompt, updateContextArchivesPromptContent, cleanupContextArchivesPrompt,
     buildPromptContent,
 } from './src/promptInjection.js';
-import { updateBatchVisuals, scheduleBatchVisualUpdate, showProgressDialog, showIndeterminateProgress } from './src/ui.js';
+import { updateBatchVisuals, scheduleBatchVisualUpdate, showIndeterminateProgress } from './src/ui.js';
 import { openSummarizerModal, closeSummarizerModal, refreshSummarizerModal } from './src/modal.js';
+import {
+    finishBatchProgress, getBatchProgressStatus, isBatchProgressCancelled,
+    showBatchProgress, startBatchProgress, updateBatchProgress,
+} from './src/batchProgress.js';
 import {
     getConfig as getCAConfig, setConfig as setCAConfig,
     getPlacementConfig as getCAPlacement, setPlacementConfig as setCAPlacement,
@@ -49,26 +56,24 @@ let autoProcessTimer = null;
 
 async function updateMacroCache() {
     if (!isEnabled()) { cachedComprehensiveSummary = null; return; }
-    try { cachedComprehensiveSummary = await getComprehensiveSummary(); } catch { cachedComprehensiveSummary = null; }
+    const id = getActiveArchiveId();
+    try {
+        const summary = await getComprehensiveSummary();
+        if (getActiveArchiveId() === id) cachedComprehensiveSummary = summary;
+    } catch { if (getActiveArchiveId() === id) cachedComprehensiveSummary = null; }
 }
 
 // ============================================================
 // Generate interceptor
 // ============================================================
 
-globalThis.summarizer_intercept_messages = function (chat, _contextSize, _abort, _type) {
+globalThis.summarizer_intercept_messages = async function (chat, _contextSize, _abort, _type) {
+    try { await initializeChatArchive(); } catch (error) { console.error('[Summarizer] Memory unavailable for this reply:', error); return; }
     if (!isEnabled()) return;
+    updateSummarizerPromptContent();
+    await updateContextArchivesPromptContent();
     const context = getContext();
-    const IGNORE_SYMBOL = context.symbols.ignore;
-    if (!IGNORE_SYMBOL) return;
-    const chatLength = chat.length;
-    const excludeCount = getMessageExclusionCount(chatLength);
-    for (let i = 0; i < excludeCount; i++) {
-        chat[i] = structuredClone(chat[i]);
-        if (!chat[i].extra) chat[i].extra = {};
-        chat[i].extra[IGNORE_SYMBOL] = true;
-    }
-
+    trimCoveredHistory(chat, context.chat, getMessageExclusionCount(context.chat.length), context.symbols?.ignore);
 };
 
 // ============================================================
@@ -90,12 +95,9 @@ async function autoProcessNewBatches() {
     if (!isEnabled() || !getSetting('auto')) return;
 
     const context = getContext();
-    const batchSize = getBatchSize();
     const autoBuffer = getSetting('autoBuffer') || 0;
     const effectiveLength = Math.max(0, context.chat.length - autoBuffer);
-    const completeBatches = Math.floor(effectiveLength / batchSize);
-    const processedBatches = getBatches().filter(b => !b.dirty && b.summary).length;
-    if (completeBatches <= processedBatches) return;
+    if (getUnprocessedBatches(effectiveLength).length === 0) return;
 
     try {
         await processUnprocessedBatches(null, false, effectiveLength);
@@ -111,31 +113,54 @@ async function autoProcessNewBatches() {
 // ============================================================
 
 async function processNewBatches(silent = false) {
+    if (getBatchProgressStatus()) {
+        showBatchProgress();
+        return;
+    }
     if (!isEnabled()) { if (!silent) toastr.warning('Summarizer is disabled for this chat'); return; }
 
     const unprocessed = getUnprocessedBatches(getContext().chat.length);
     if (unprocessed.length === 0) { if (!silent) toastr.info('All batches are already processed'); return; }
+    if (isSummarizerRunning) { if (!silent) toastr.info('Summary processing is already running'); return; }
 
     const connectionProfile = getSetting('connectionProfile');
+    const context = getContext();
+    const profiles = context?.extensionSettings?.connectionManager?.profiles;
+    const modelOnly = isModelOnlyRef(connectionProfile);
+    const hasDirectProfile = modelOnly
+        ? modelOnlyProfiles(context).some(profile => profile.id === connectionProfile)
+        : Boolean(connectionProfile && context?.ConnectionManagerRequestService?.sendRequest
+            && Array.isArray(profiles)
+            && profiles.some(profile => profile.id === connectionProfile
+                || profile.name?.toLowerCase() === String(connectionProfile).toLowerCase()));
     let originalProfile = null;
-    let progressDialog = silent ? null : showProgressDialog();
+    startBatchProgress({
+        canContinueInBackground: hasDirectProfile,
+        onContinueInBackground: () => {
+            closeSummarizerModal();
+            toastr.info('Summary processing will continue in the background');
+        },
+        showDialog: !silent,
+    });
+    isSummarizerRunning = true;
 
     try {
-        if (connectionProfile) {
+        // Direct Connection Manager requests do not change the active chat profile.
+        // The legacy fallback still switches once for the run and stays foreground-only.
+        if (connectionProfile && !modelOnly && !hasDirectProfile) {
             const r = await switchToProfileWithConfirmation(connectionProfile);
             if (r.success) originalProfile = r.originalProfile;
         }
 
         const results = await processUnprocessedBatches((progress) => {
-            if (progressDialog) {
-                progressDialog.updateProgress(progress.current, progress.total, progress.type);
-                if (progressDialog.isCancelled()) throw new Error('Cancelled by user');
-            }
-        }, !!connectionProfile);
+            updateBatchProgress(progress);
+            if (isBatchProgressCancelled()) throw new Error('Cancelled by user');
+        }, !!connectionProfile, null, !hasDirectProfile, () => {
+            refreshSummarizerModal();
+        });
 
         updateBatchVisuals();
         updateSummarizerPromptContent();
-        if (progressDialog) progressDialog.close();
 
         const successful = results.filter(r => !r.error).length;
         const failed = results.filter(r => r.error).length;
@@ -145,23 +170,28 @@ async function processNewBatches(silent = false) {
             else toastr.success(`Successfully processed ${successful} batches`);
         }
     } catch (e) {
-        if (progressDialog) progressDialog.close();
         if (e.message === 'Cancelled by user') toastr.info('Processing cancelled');
         else if (!silent) toastr.error('Failed to process batches: ' + e.message);
     } finally {
         if (originalProfile) await restoreProfileWithConfirmation(originalProfile);
+        finishBatchProgress();
+        isSummarizerRunning = false;
+        refreshSummarizerModal();
     }
 }
 
 async function generateComprehensiveSummary() {
-    const allBatches = getBatches().filter(b => !b.dirty && b.summary);
+    const allBatches = getBatches().filter(b => !b.dirty && !b.suppressed && b.summary);
     const batches = getBackboneBatches();
     if (allBatches.length === 0) { toastr.error('No batch summaries available. Process batches first.'); return; }
-    const excluded = allBatches.length - batches.length;
+    const hasPrivateInputs = batches.length !== allBatches.length || allBatches.some(batch => batch.characterMemories?.length);
+    const sharedNote = !batches.length ? 'There are no unrestricted common summaries to share.'
+        : hasPrivateInputs ? `A second request will build the shared recap from ${batches.length} common batch summaries. Character-only memories stay with their named characters.`
+            : 'All source material is shared, so one request will create both recaps.';
 
     const context = getContext();
     const confirmed = await context.callGenericPopup(
-        `Generate a complete archival recap from ${allBatches.length} memor${allBatches.length === 1 ? 'y' : 'ies'}?${excluded > 0 ? `\n\nA prompt-safe story backbone will use the ${batches.length} unrestricted common memor${batches.length === 1 ? 'y' : 'ies'}. The other ${excluded} will remain separate so their activation and character rules are preserved.` : '\n\nAll memories are eligible for the prompt-safe story backbone.'}`,
+        `Generate a complete archival recap from ${allBatches.length} memor${allBatches.length === 1 ? 'y' : 'ies'}?\n\n${sharedNote}`,
         'confirm', '', { okButton: 'Generate', cancelButton: 'Cancel' },
     );
     if (!confirmed) return;
@@ -201,7 +231,10 @@ async function generateComprehensiveSummary() {
 // ============================================================
 
 function registerEventHandlers() {
-    globalThis.addEventListener?.('summarizer:comprehensive-changed', updateMacroCache);
+    globalThis.addEventListener?.('summarizer:comprehensive-changed', () => {
+        updateMacroCache();
+        updateContextArchivesPromptContent();
+    });
 
     eventSource.on(event_types.MESSAGE_RECEIVED, async (messageId, type) => {
         if (type !== 'normal' || !isEnabled() || !getSetting('auto')) return;
@@ -221,12 +254,9 @@ function registerEventHandlers() {
         }
 
         // Quick check: are there even batches to process?
-        const batchSize = getBatchSize();
         const autoBuffer = getSetting('autoBuffer') || 0;
         const effectiveLength = Math.max(0, context.chat.length - autoBuffer);
-        const completeBatches = Math.floor(effectiveLength / batchSize);
-        const processedBatches = getBatches().filter(b => !b.dirty && b.summary).length;
-        if (completeBatches <= processedBatches) return;
+        if (getUnprocessedBatches(effectiveLength).length === 0) return;
 
         // Defer to next tick to let ST fully settle its internal state.
         // This is intentionally NOT a long poll — just a brief yield.
@@ -250,16 +280,38 @@ function registerEventHandlers() {
         }, 1000);
     });
 
-    eventSource.on(event_types.CHAT_CHANGED, () => {
+    const refreshChatArchive = async () => {
         if (autoProcessTimer) clearTimeout(autoProcessTimer);
         autoProcessTimer = null;
+        cachedComprehensiveSummary = null;
         invalidateSummarizerPromptCache();
-        scheduleBatchVisualUpdate();
-        refreshSummarizerModal();
         updateSummarizerPromptContent();
-        updateContextArchivesPromptContent();
-        updateMacroCache();
+        cleanupContextArchivesPrompt();
+        try {
+            await flushStore().catch(error => console.warn('[Summarizer] Previous chat still has unsaved memory:', error));
+            await initializeChatArchive(true);
+            invalidateSummarizerPromptCache();
+            scheduleBatchVisualUpdate();
+            refreshSummarizerModal();
+            updateSummarizerPromptContent();
+            await updateContextArchivesPromptContent();
+            await updateMacroCache();
+        } catch (error) {
+            console.error('[Summarizer] Could not load chat memory:', error);
+            toastr.error(error.message, 'Summarizer memory unavailable');
+        }
+    };
+    eventSource.on(event_types.CHAT_CHANGED, refreshChatArchive);
+    const storageEvent = task => task.catch(error => {
+        console.error('[Summarizer] Archive lifecycle failed:', error);
+        toastr.error(error.message, 'Summarizer archive');
     });
+    if (event_types.CHAT_RENAMED) eventSource.on(event_types.CHAT_RENAMED,
+        event => storageEvent(renameChatArchive(event).then(refreshChatArchive)));
+    if (event_types.CHAT_DELETED) eventSource.on(event_types.CHAT_DELETED,
+        id => { void storageEvent(deleteChatArchive(id, 'character')); });
+    if (event_types.GROUP_CHAT_DELETED) eventSource.on(event_types.GROUP_CHAT_DELETED,
+        id => { void storageEvent(deleteChatArchive(id, 'group')); });
 
     // In group chats ST changes the active responder for each generation. Rebuild
     // here so hard card/tag restrictions are evaluated for that specific card.
@@ -270,17 +322,13 @@ function registerEventHandlers() {
         });
     }
 
-    if (event_types.MESSAGE_RENDERED) {
-        eventSource.on(event_types.MESSAGE_RENDERED, () => scheduleBatchVisualUpdate());
+    for (const event of new Set([event_types.MESSAGE_RENDERED, event_types.USER_MESSAGE_RENDERED,
+        event_types.CHARACTER_MESSAGE_RENDERED, event_types.MORE_MESSAGES_LOADED].filter(Boolean))) {
+        eventSource.on(event, () => scheduleBatchVisualUpdate());
     }
 
-    const refreshChangedBatch = (messageIndex, indexesShifted = false) => {
-        const index = Number.parseInt(messageIndex, 10);
-        if (!Number.isInteger(index) || index < 0) return;
-        const marked = indexesShifted
-            ? markBatchesDirtyFrom(index)
-            : markBatchRangeDirty(index, index);
-        if (marked > 0) {
+    const refreshChangedBatch = (marked) => {
+        if (marked) {
             invalidateSummarizerPromptCache();
             scheduleBatchVisualUpdate();
         }
@@ -293,10 +341,13 @@ function registerEventHandlers() {
         event_types.MESSAGE_SWIPED,
     ].filter(Boolean));
     for (const eventName of contentChangeEvents) {
-        eventSource.on(eventName, messageIndex => refreshChangedBatch(messageIndex, false));
+        eventSource.on(eventName, messageIndex => {
+            const index = Number.parseInt(messageIndex, 10);
+            if (Number.isInteger(index) && index >= 0) refreshChangedBatch(markBatchRangeDirty(index, index));
+        });
     }
     if (event_types.MESSAGE_DELETED) {
-        eventSource.on(event_types.MESSAGE_DELETED, messageIndex => refreshChangedBatch(messageIndex, true));
+        eventSource.on(event_types.MESSAGE_DELETED, () => refreshChangedBatch(reconcileDeletedMessages()));
     }
 }
 
@@ -347,7 +398,7 @@ function registerSlashCommands() {
                 'Clear all summaries for this chat?\n\nThis cannot be undone.',
                 'confirm', '', { okButton: 'Clear All', cancelButton: 'Cancel' },
             );
-            if (ok) { fullReset(); updateBatchVisuals(); toastr.success('All summaries cleared'); }
+            if (ok) { await fullReset(); updateBatchVisuals(); toastr.success('All summaries cleared'); }
             return '';
         },
         helpString: 'Clear all summaries for the current chat',
@@ -496,7 +547,10 @@ function exposePublicAPI() {
     window.Summarizer = {
         // Core access
         getComprehensiveSummary,
-        getSummary: getFileSummary,
+        getSummary: async reference => {
+            const entry = await getFileSummary(reference);
+            return needsBackboneReview(entry) ? { ...entry, contextText: '' } : entry;
+        },
         getBatches,
         isEnabled,
 
@@ -512,6 +566,8 @@ function exposePublicAPI() {
         // Generation
         processUnprocessedBatches,
         generateComprehensive,
+        getBatchProcessingStatus: getBatchProgressStatus,
+        showBatchProcessingProgress: showBatchProgress,
 
         // Prompt management
         applySummarizerPrompt,
@@ -571,14 +627,16 @@ jQuery(async () => {
     // Expose API immediately
     exposePublicAPI();
 
-    // Initialize macro cache
+    // Startup can precede the first CHAT_CHANGED event.
+    try { await initializeChatArchive(); } catch (error) { console.error('[Summarizer] Initial archive load failed:', error); }
     updateMacroCache();
 
     // Apply standalone prompts once the app is ready.
     let promptsApplied = false;
-    const runApply = () => {
+    const runApply = async () => {
         if (promptsApplied) return;
         promptsApplied = true;
+        try { await initializeChatArchive(); } catch (error) { console.error('[Summarizer] Archive load failed:', error); }
         applyStandalonePrompts();
     };
 

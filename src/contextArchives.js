@@ -2,14 +2,14 @@
  * contextArchives.js — Context Archives for Summarizer
  *
  * Assign comprehensive summaries from prior chats to inject into the current chat.
- * Pool of summaries from archive_summarizer.json, optionally filtered by character.
+ * Shared recap library, optionally filtered by character.
  * Three token overflow strategies: priority, balanced, contextWeighted.
  */
-import { chat_metadata, chat, saveSettingsDebounced } from '../../../../../script.js';
-import { extension_settings, getContext, saveMetadataDebounced } from '../../../../extensions.js';
-import { getStore, getSummary } from './fileStore.js';
-import { isEnabled, getBatches, MODULE_NAME, getSetting, getChatMetadata } from './storage.js';
-import { getPromptSafeArchiveText } from './memoryPolicy.js';
+import { chat, saveSettingsDebounced } from '../../../../../script.js';
+import { extension_settings, getContext } from '../../../../extensions.js';
+import { getStore, getSummary, saveChatArchive, isArchiveReady, getActiveArchiveId } from './fileStore.js';
+import { isEnabled, getBatches, MODULE_NAME, getSetting, getChatMetadata, isArchivePendingReview } from './storage.js';
+import { getPromptSafeArchiveText, needsBackboneReview } from './memoryPolicy.js';
 
 // ============================================================
 // Default config
@@ -56,22 +56,21 @@ export function setPlacementConfig(key, value) {
 }
 
 // ============================================================
-// Per-chat assignments (chat_metadata)
+// Per-chat assignments (chat metadata)
 // ============================================================
 
 function ensureChatMetadata() {
-    if (!chat_metadata || !getContext()?.chatId) return null;
-    // Call getChatMetadata to ensure storage.js has properly initialized chat_metadata[MODULE_NAME]
+    if (!isArchiveReady()) return null;
     const meta = getChatMetadata();
     if (!meta) return null;
-    if (!chat_metadata[MODULE_NAME].contextArchives) {
-        chat_metadata[MODULE_NAME].contextArchives = {
+    if (!meta.contextArchives) {
+        meta.contextArchives = {
             assigned: [],
             enabled: true,
             includeQuotes: false,
         };
     }
-    return chat_metadata[MODULE_NAME].contextArchives;
+    return meta.contextArchives;
 }
 
 export function getAssignedArchives() {
@@ -88,7 +87,7 @@ export function setContextArchivesEnabled(enabled) {
     const ca = ensureChatMetadata();
     if (!ca) return;
     ca.enabled = enabled;
-    saveMetadataDebounced();
+    saveChatArchive();
 }
 
 export function isContextArchivesQuotesEnabled() {
@@ -100,7 +99,7 @@ export function setContextArchivesQuotesEnabled(enabled) {
     const ca = ensureChatMetadata();
     if (!ca) return;
     ca.includeQuotes = enabled;
-    saveMetadataDebounced();
+    saveChatArchive();
 }
 
 export function assignArchive(chatFilename, label) {
@@ -113,7 +112,7 @@ export function assignArchive(chatFilename, label) {
     }
 
     ca.assigned.push({ chatFilename, label });
-    saveMetadataDebounced();
+    saveChatArchive();
     return true;
 }
 
@@ -125,7 +124,7 @@ export function removeArchive(chatFilename) {
     if (idx === -1) return false;
 
     ca.assigned.splice(idx, 1);
-    saveMetadataDebounced();
+    saveChatArchive();
     return true;
 }
 
@@ -142,7 +141,7 @@ export function moveArchive(chatFilename, direction) {
     const temp = ca.assigned[idx];
     ca.assigned[idx] = ca.assigned[newIdx];
     ca.assigned[newIdx] = temp;
-    saveMetadataDebounced();
+    saveChatArchive();
     return true;
 }
 
@@ -160,8 +159,7 @@ export async function getArchivePool(options = {}) {
     const store = await getStore();
     if (!store?.summaries) return [];
 
-    const context = getContext();
-    const currentChatFilename = context.chat_metadata?.file_name || `${context.chatId}.jsonl`;
+    const currentChatFilename = getActiveArchiveId();
 
     const pool = [];
 
@@ -182,9 +180,9 @@ export async function getArchivePool(options = {}) {
         }
 
         const isCurrent = chatFilename === currentChatFilename;
-        const label = formatArchiveLabel(chatFilename, entry, isCurrent);
+        const label = formatArchiveLabel(entry.chatFilename || chatFilename, entry, isCurrent);
 
-        pool.push({ chatFilename, label, entry, isCurrent });
+        pool.push({ chatFilename, label, entry: needsBackboneReview(entry) ? { ...entry, contextText: '' } : entry, isCurrent });
     }
 
     // Sort: current chat first, then by lastGenerated descending
@@ -501,19 +499,24 @@ function scoreParagraph(paragraph, keywords) {
  * Build the injection content from assigned context archives.
  * Applies the selected token overflow strategy.
  */
-export async function buildContextArchivesContent() {
+export async function buildContextArchivesContent(maxTokensOverride = null) {
     const ca = ensureChatMetadata();
     if (!ca?.enabled) return '';
     if (!ca.assigned || ca.assigned.length === 0) return '';
 
     const config = getConfig();
     if (config.placement?.includeInPrompts === false) return '';
+    const maxTokens = maxTokensOverride === null
+        ? (config.maxTokens || 2000)
+        : Math.max(0, Math.min(config.maxTokens || 2000, Math.round(maxTokensOverride)));
+    if (maxTokens <= 0) return '';
 
     const includeQuotes = ca.includeQuotes ?? false;
 
     // Load summaries for each assigned archive
     const summaries = [];
     for (const assignment of ca.assigned) {
+        if (isArchivePendingReview(assignment.chatFilename)) continue;
         const entry = await getSummary(assignment.chatFilename);
         const safeText = getPromptSafeArchiveText(entry);
         if (!safeText) continue;
@@ -533,20 +536,20 @@ export async function buildContextArchivesContent() {
     if (summaries.length === 0) return '';
 
     // Apply token strategy
-    const maxTokens = config.maxTokens || 2000;
+    const strategyBudget = maxTokensOverride === null ? maxTokens : Math.max(0, maxTokens - 80);
     const strategy = config.overflowStrategy || 'priority';
 
     let processed;
     switch (strategy) {
         case 'balanced':
-            processed = applyBalancedStrategy(summaries, maxTokens);
+            processed = applyBalancedStrategy(summaries, strategyBudget);
             break;
         case 'contextWeighted':
-            processed = applyContextWeightedStrategy(summaries, maxTokens);
+            processed = applyContextWeightedStrategy(summaries, strategyBudget);
             break;
         case 'priority':
         default:
-            processed = applyPriorityStrategy(summaries, maxTokens);
+            processed = applyPriorityStrategy(summaries, strategyBudget);
             break;
     }
 
@@ -570,7 +573,15 @@ export async function buildContextArchivesContent() {
         return section;
     });
 
-    return `<prior_story_context>\n${preamble}\n\n${sections.join('\n\n')}\n</prior_story_context>`;
+    const prefix = `<prior_story_context>\n${preamble}\n\n`;
+    const suffix = '\n</prior_story_context>';
+    const body = sections.join('\n\n');
+    if (maxTokensOverride !== null && estimateTokens(prefix + body + suffix) > maxTokens) {
+        const availableChars = maxTokens * 4 - prefix.length - suffix.length;
+        if (availableChars <= 0) return '';
+        return prefix + smartTruncate(body, availableChars) + suffix;
+    }
+    return prefix + body + suffix;
 }
 
 /**

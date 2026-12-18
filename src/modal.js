@@ -7,16 +7,17 @@
  * - Right content: tab-specific views
  * - CSS class prefix: ss-
  */
+import { appendModelOnlyOptions } from './modelOnlyConnections.js';
 import { getContext } from '../../../../extensions.js';
 import { tags, tag_map } from '../../../../tags.js';
 import {
-    getBatches, getBatch, updateBatch, deleteBatch,
+    getBatches, getBatch, updateBatch, deleteBatch, deleteBatches,
     getBatchSize, setBatchSize,
     getSetting, setSetting, getPromptSettings, setPromptSetting,
     toggleEnabled, isEnabled,
     getComprehensiveSummary, updateComprehensiveSummary, clearComprehensiveSummary,
-    getBackboneBatches, isComprehensiveSummaryCurrent,
-    toggleQuotePin, getPinnedQuotes, getPinnedQuoteCount,
+    getBackboneBatches, isComprehensiveSummaryCurrent, isArchivePendingReview,
+    toggleQuotePin, updatePinnedQuotes, getPinnedQuotes, getPinnedQuoteCount,
 } from './storage.js';
 import { regenerateBatch, regenerateComprehensive } from './generator.js';
 import {
@@ -26,14 +27,19 @@ import {
 } from './promptInjection.js';
 import { updateBatchVisuals } from './ui.js';
 import { makeModalDraggable } from './draggableModal.js';
+import { renderLoreTab } from './loreTab.js';
 import {
     CARD_DELIVERY_MODES,
     getBatchMemoryPolicy,
+    needsBackboneReview,
     KNOWLEDGE_MODES,
     TAG_DELIVERY_MODES,
 } from './memoryPolicy.js';
 import { normalizeCharacterMemories } from './characterMemories.js';
-import { getStore, getSummary, updateSummary, deleteSummary, flushStore } from './fileStore.js';
+import { normalizeEmotionalMemories } from './emotionalMemory.js';
+import { renderArchiveStorageTab } from './archiveTransfer.js';
+import { openQuoteBrowser } from './quoteBrowser.js';
+import { getStore, getSummary, updateSummary, deleteSummary, flushStore, isArchiveReady, getActiveArchiveId } from './fileStore.js';
 import {
     getConfig as getCAConfig, setConfig as setCAConfig,
     getPlacementConfig as getCAPlacement, setPlacementConfig as setCAPlacement,
@@ -50,6 +56,10 @@ let isOpen = false;
 let activeTab = 'batches';
 let draggableModal = null;
 let contentRenderVersion = 0;
+let batchSelectionChatId = '';
+const selectedBatchIds = new Set();
+let pinnedSelectionChatId = '';
+const selectedPinnedKeys = new Set();
 
 // Archive filter state (persists while modal is open)
 let archiveSearchText = '';
@@ -61,10 +71,12 @@ const OVERLAY_ID = 'ss-overlay';
 
 const TABS = [
     { id: 'batches',       icon: 'fa-layer-group', label: 'Batches' },
+    { id: 'lore',          icon: 'fa-book-open',   label: 'Lore' },
     { id: 'comprehensive', icon: 'fa-scroll',       label: 'Comprehensive' },
     { id: 'pinned',        icon: 'fa-thumbtack',    label: 'Pinned Quotes' },
     { id: 'archives',      icon: 'fa-box-archive',  label: 'Archives' },
     { id: 'settings',      icon: 'fa-gear',         label: 'Settings' },
+    { id: 'storage',       icon: 'fa-floppy-disk',  label: 'Memory Storage' },
 ];
 
 // ============================================================
@@ -183,8 +195,19 @@ function renderContent() {
     const content = document.getElementById('ss-content');
     if (!content) return;
 
+    if (getContext()?.chatId && !isArchiveReady() && activeTab !== 'archives' && activeTab !== 'storage') {
+        content.innerHTML = '<div class="ss-empty-state"><p>Chat memory is loading. If loading fails, use Memory Storage to import a backup.</p></div>';
+        return;
+    }
     switch (activeTab) {
+        case 'storage': renderArchiveStorageTab(content, () => {
+            invalidateSummarizerPromptCache();
+            updateSummarizerPromptContent();
+            updateContextArchivesPromptContent();
+            renderContent();
+        }); break;
         case 'batches':       renderBatchesTab(content); break;
+        case 'lore':          renderLoreTab(content); break;
         case 'comprehensive': renderComprehensiveTab(content, version); break;
         case 'pinned':        renderPinnedTab(content); break;
         case 'archives':      renderArchivesTab(content, version); break;
@@ -204,18 +227,30 @@ function renderBatchesTab(container) {
     }
 
     const batches = getBatches();
+    if (context.chatId !== batchSelectionChatId) {
+        batchSelectionChatId = context.chatId;
+        selectedBatchIds.clear();
+    }
+    for (const id of selectedBatchIds) if (!batches.some(batch => batch.id === id)) selectedBatchIds.delete(id);
     const enabled = isEnabled();
     const pinnedTotal = getPinnedQuoteCount();
+    const processing = globalThis.Summarizer?.getBatchProcessingStatus?.();
+    const processLabel = processing
+        ? `<i class="fa-solid fa-bars-progress"></i> View Progress${processing.total > 0 ? ` ${processing.current}/${processing.total}` : ''}`
+        : '<i class="fa-solid fa-play"></i> Process All';
 
     container.innerHTML = `
         <div class="ss-tab-header">
             <span class="ss-tab-title">Batches</span>
             <div class="ss-tab-actions">
-                <button class="ss-btn ss-btn-accent" id="ss-process-all"><i class="fa-solid fa-play"></i> Process All</button>
+                <button class="ss-btn ss-btn-accent" id="ss-process-all">${processLabel}</button>
                 <button class="ss-btn ss-btn-ghost" id="ss-clear-all"><i class="fa-solid fa-trash"></i> Clear</button>
             </div>
         </div>
-        ${pinnedTotal > 0 ? `<div class="ss-pinned-summary"><i class="fa-solid fa-thumbtack"></i> ${pinnedTotal} pinned quote${pinnedTotal !== 1 ? 's' : ''} — always included in context</div>` : ''}
+        ${pinnedTotal > 0 ? `<div class="ss-pinned-summary"><i class="fa-solid fa-thumbtack"></i> ${pinnedTotal} pinned quote${pinnedTotal !== 1 ? 's' : ''} — ${getSetting('sharedMemoryBudgetTokens') > 0 ? 'high priority within the shared allowance' : 'always included in context'}</div>` : ''}
+        ${batches.length ? `<div class="ss-batch-bulk"><label><input type="checkbox" id="ss-batch-select-all" ${selectedBatchIds.size === batches.length ? 'checked' : ''}> Select all</label>
+            <button class="ss-btn ss-btn-ghost ss-btn-danger-text" id="ss-batch-delete-selected" ${selectedBatchIds.size ? '' : 'disabled'}>Delete for regeneration (${selectedBatchIds.size})</button>
+            <button class="ss-btn ss-btn-ghost" id="ss-batch-suppress-selected" ${selectedBatchIds.size ? '' : 'disabled'}>Suppress selected (${selectedBatchIds.size})</button></div>` : ''}
         <div class="ss-batch-list" id="ss-batch-list">
             ${batches.length === 0
                 ? '<div class="ss-empty">No batches yet. Process messages to create summaries.</div>'
@@ -232,8 +267,11 @@ function renderBatchCard(batch, index) {
     const quoteCount = batch.quotes?.length || 0;
     const pinnedCount = batch.quotes?.filter(q => q.pinned)?.length || 0;
     const characterMemoryCount = normalizeCharacterMemories(batch.characterMemories).length;
+    const emotionalMemoryCount = normalizeEmotionalMemories(batch.emotionalMemories).length;
     const typeLabel = batch.type === 'establishment' ? 'Setup' : batch.type === 'history' ? 'History' : '';
-    const summaryPreview = batch.summary?.length > 120 ? batch.summary.substring(0, 117) + '...' : (batch.summary || '');
+    const summaryPreview = batch.suppressed && !batch.dirty
+        ? 'Skipped during Process All. Regenerate this batch or delete it to make it eligible again.'
+        : batch.summary?.length > 120 ? batch.summary.substring(0, 117) + '...' : (batch.summary || '');
     const memoryPolicy = getBatchMemoryPolicy(batch);
     const importance = Number.isFinite(batch.importance) ? Math.max(1, Math.min(10, Math.round(batch.importance))) : 5;
     const keywordLabel = memoryPolicy.keywordActivated
@@ -250,11 +288,13 @@ function renderBatchCard(batch, index) {
     let statusClass = '';
     let statusLabel = '';
     if (isDirty) { statusClass = 'ss-batch-dirty'; statusLabel = 'Needs regen'; }
+    else if (batch.suppressed) { statusLabel = 'Suppressed'; }
     else if (isEdited) { statusClass = 'ss-batch-edited'; statusLabel = 'Edited'; }
 
     return `
         <div class="ss-batch-card ${statusClass}" data-batch-id="${batch.id}">
             <div class="ss-batch-card-header">
+                <label class="ss-batch-select" title="Select batch"><input type="checkbox" class="ss-batch-item-select" ${selectedBatchIds.has(batch.id) ? 'checked' : ''} aria-label="Select Batch ${index + 1}"></label>
                 <div class="ss-batch-card-info">
                     <span class="ss-batch-num">Batch ${index + 1}</span>
                     ${typeLabel ? `<span class="ss-batch-type">${typeLabel}</span>` : ''}
@@ -267,6 +307,7 @@ function renderBatchCard(batch, index) {
                     ${knowledgeLabel ? `<span class="ss-batch-memory-badge" title="Character knowledge"><i class="fa-solid fa-brain"></i> ${knowledgeLabel}</span>` : ''}
                     ${restrictionLabel ? `<span class="ss-batch-memory-badge" title="Delivery overrides"><i class="fa-solid fa-filter"></i> ${restrictionLabel}</span>` : ''}
                     ${characterMemoryCount > 0 ? `<span class="ss-batch-memory-badge" title="Character memories"><i class="fa-solid fa-user-shield"></i> ${characterMemoryCount}</span>` : ''}
+                    ${emotionalMemoryCount > 0 ? `<span class="ss-batch-memory-badge" title="Emotional memories"><i class="fa-solid fa-heart-pulse"></i> ${emotionalMemoryCount}</span>` : ''}
                     ${quoteCount > 0 ? `<span class="ss-batch-quotes">💬 ${quoteCount}${pinnedCount > 0 ? ` <i class="fa-solid fa-thumbtack"></i>${pinnedCount}` : ''}</span>` : ''}
                     <div class="ss-batch-card-actions">
                         <button class="ss-btn-icon ss-batch-jump" title="Jump to message"><i class="fa-solid fa-arrow-up-right-from-square"></i></button>
@@ -283,6 +324,48 @@ function renderBatchCard(batch, index) {
 }
 
 function wireBatchesEvents(container) {
+    const refreshSelection = () => {
+        const count = selectedBatchIds.size;
+        const deleteButton = container.querySelector('#ss-batch-delete-selected');
+        const suppressButton = container.querySelector('#ss-batch-suppress-selected');
+        if (deleteButton) { deleteButton.disabled = count === 0; deleteButton.textContent = `Delete for regeneration (${count})`; }
+        if (suppressButton) { suppressButton.disabled = count === 0; suppressButton.textContent = `Suppress selected (${count})`; }
+        const all = container.querySelector('#ss-batch-select-all');
+        if (all) all.checked = count > 0 && count === getBatches().length;
+    };
+    container.querySelector('#ss-batch-select-all')?.addEventListener('change', (e) => {
+        for (const batch of getBatches()) {
+            if (e.target.checked) selectedBatchIds.add(batch.id);
+            else selectedBatchIds.delete(batch.id);
+        }
+        container.querySelectorAll('.ss-batch-item-select').forEach(input => { input.checked = e.target.checked; });
+        refreshSelection();
+    });
+    container.querySelector('#ss-batch-list')?.addEventListener('change', (e) => {
+        if (!e.target.matches('.ss-batch-item-select')) return;
+        const id = e.target.closest('.ss-batch-card')?.dataset.batchId;
+        if (!id) return;
+        if (e.target.checked) selectedBatchIds.add(id);
+        else selectedBatchIds.delete(id);
+        refreshSelection();
+    });
+    const applyBulkAction = suppress => {
+        const ids = getBatches().filter(batch => selectedBatchIds.has(batch.id)).map(batch => batch.id);
+        if (!ids.length) return;
+        const message = suppress
+            ? `Suppress ${ids.length} selected batch(es)? Their summaries, quotes, and untouched AI Lore will be removed. Process All will skip them until their source messages change; you can regenerate them manually.`
+            : `Delete ${ids.length} selected batch(es)? Untouched AI Lore from them will be removed. Process All or auto-mode can regenerate the batches later.`;
+        if (!confirm(message)) return;
+        deleteBatches(ids, { suppress });
+        selectedBatchIds.clear();
+        updateBatchVisuals();
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
+        renderContent();
+    };
+    container.querySelector('#ss-batch-delete-selected')?.addEventListener('click', () => applyBulkAction(false));
+    container.querySelector('#ss-batch-suppress-selected')?.addEventListener('click', () => applyBulkAction(true));
+
     // Process All
     container.querySelector('#ss-process-all')?.addEventListener('click', async () => {
         await getContext().executeSlashCommandsWithOptions('/summarizer-process');
@@ -295,7 +378,7 @@ function wireBatchesEvents(container) {
         const ok = await ctx.callGenericPopup('Clear all summaries for this chat?\n\nThis cannot be undone.', 'confirm', '', { okButton: 'Clear All', cancelButton: 'Cancel' });
         if (!ok) return;
         const { fullReset } = await import('./storage.js');
-        fullReset();
+        try { await fullReset(); } catch (error) { toastr.error(error.message); return; }
         updateBatchVisuals();
         invalidateSummarizerPromptCache();
         updateSummarizerPromptContent();
@@ -308,6 +391,7 @@ function wireBatchesEvents(container) {
         const card = e.target.closest('.ss-batch-card');
         if (!card) return;
         const batchId = card.dataset.batchId;
+        if (e.target.closest('.ss-batch-select')) return;
 
         // Jump to message
         if (e.target.closest('.ss-batch-jump')) {
@@ -320,17 +404,20 @@ function wireBatchesEvents(container) {
         }
 
         // Regenerate
-        if (e.target.closest('.ss-batch-regen')) {
+        const regenerateButton = e.target.closest('.ss-batch-regen');
+        if (regenerateButton) {
+            regenerateButton.disabled = true;
             card.querySelector('.ss-batch-preview').textContent = 'Regenerating...';
             try {
-                await regenerateBatch(batchId);
-                updateBatchVisuals();
-                invalidateSummarizerPromptCache();
-                updateSummarizerPromptContent();
-                toastr.success('Batch regenerated');
-                renderContent();
+                if (await regenerateBatch(batchId)) {
+                    updateBatchVisuals();
+                    invalidateSummarizerPromptCache();
+                    updateSummarizerPromptContent();
+                    toastr.success('Batch regenerated');
+                }
             } catch (err) {
                 toastr.error('Failed: ' + err.message);
+            } finally {
                 renderContent();
             }
             return;
@@ -342,7 +429,7 @@ function wireBatchesEvents(container) {
             if (!batch) return;
             const batches = getBatches();
             const idx = batches.indexOf(batch);
-            if (!confirm(`Delete Batch ${idx + 1}?`)) return;
+            if (!confirm(`Delete Batch ${idx + 1}? Its untouched AI Lore will be removed. Process All or auto-mode can regenerate the batch later.`)) return;
             deleteBatch(batchId);
             updateBatchVisuals();
             invalidateSummarizerPromptCache();
@@ -369,7 +456,7 @@ async function renderComprehensiveTab(container, version) {
         return;
     }
 
-    const comprehensive = await getComprehensiveSummary();
+    const comprehensive = await getComprehensiveSummary({ forEditing: true });
     if (!isOpen || version !== contentRenderVersion || activeTab !== 'comprehensive') return;
 
     if (!comprehensive) {
@@ -398,6 +485,7 @@ async function renderComprehensiveTab(container, version) {
     const lastUpdated = new Date(comprehensive.lastGenerated).toLocaleString();
     const quoteCount = comprehensive.quotes?.length || 0;
     const current = isComprehensiveSummaryCurrent(comprehensive);
+    const reviewBackbone = needsBackboneReview(comprehensive);
     const includedCount = comprehensive.basedOnBackboneBatches?.length || 0;
     const excludedCount = comprehensive.metadata?.excludedScopedMemories || 0;
     let metaParts = [];
@@ -419,11 +507,11 @@ async function renderComprehensiveTab(container, version) {
             ${metaParts.length > 0 ? `<span>${metaParts.map(escapeHtml).join(' · ')}</span>` : ''}
             ${comprehensive.edited ? '<span class="ss-comp-edited">Edited</span>' : ''}
         </div>
-        <div class="ss-comp-policy-note ${current ? '' : 'ss-comp-policy-stale'}">
-            <i class="fa-solid ${current ? 'fa-shield-halved' : 'fa-triangle-exclamation'}"></i>
-            ${current
-                ? 'The archive recap contains everything. The prompt-safe backbone contains only always-active, unrestricted common memories; all other memories remain separate.'
-                : 'The source memories changed. Regenerate before using the comprehensive-summary macros.'}
+        <div class="ss-comp-policy-note ${current && !reviewBackbone ? '' : 'ss-comp-policy-stale'}">
+            <i class="fa-solid ${current && !reviewBackbone ? 'fa-shield-halved' : 'fa-triangle-exclamation'}"></i>
+            ${!current ? 'The source memories changed. Regenerate the recap to use it in prompts.'
+                : reviewBackbone ? 'This older backbone may include character-only details. Review the shared text below or regenerate it to resume sharing.'
+                    : 'The archive preserves character-specific knowledge. The shared backbone uses unrestricted common memories.'}
         </div>
         <div class="ss-comp-body">
             <div class="ss-comp-section">
@@ -433,6 +521,7 @@ async function renderComprehensiveTab(container, version) {
             <div class="ss-comp-section">
                 <label class="ss-field-label">Prompt-safe story backbone</label>
                 <textarea class="ss-textarea" id="ss-comp-context-text" rows="7" placeholder="No unrestricted common memories — scoped memories will remain individual."></textarea>
+                ${reviewBackbone && current ? backboneReviewControl() : ''}
             </div>
             <div class="ss-comp-section">
                 <label class="ss-field-label">Quotes (${quoteCount})</label>
@@ -471,6 +560,7 @@ function renderCompQuoteItem(quote, idx, total) {
 }
 
 function wireComprehensiveEvents(container, comp) {
+    const sourceId = getActiveArchiveId();
     // Local working copy of the quote order. Reorder buttons mutate this and
     // persist immediately; Save also writes it so a pending text edit and any
     // reordering are stored together.
@@ -521,14 +611,21 @@ function wireComprehensiveEvents(container, comp) {
     });
 
     container.querySelector('#ss-comp-save')?.addEventListener('click', async () => {
+        if (sourceId !== getActiveArchiveId()) { toastr.warning('Reopen the recap in its source chat to save it.'); return; }
         const newText = container.querySelector('#ss-comp-text')?.value?.trim();
         const newContextText = container.querySelector('#ss-comp-context-text')?.value?.trim() || '';
         const updates = { quotes: workingQuotes, edited: true };
         if (newText) updates.text = newText;
         updates.contextText = newContextText;
-        await updateComprehensiveSummary(updates);
+        if (container.querySelector('.ss-backbone-reviewed')?.checked) updates.memoryPolicyVersion = 2;
+        if (!await updateComprehensiveSummary(updates)) { toastr.error('Could not save the recap'); return; }
         toastr.success('Summary saved');
+        if (updates.memoryPolicyVersion) renderContent();
     });
+}
+
+function backboneReviewControl() {
+    return '<label><input type="checkbox" class="ss-backbone-reviewed"> I reviewed the shared text for character-only details. Use it in prompts.</label>';
 }
 
 // ============================================================
@@ -567,8 +664,8 @@ function applyArchiveFilters(entries) {
         filtered = filtered.filter(([filename, data]) => {
             const charName = (data.metadata?.character?.displayName
                 || data.metadata?.character?.name || '').toLowerCase();
-            const label = filename.replace(/\.jsonl$/i, '').replace(/_/g, ' ').toLowerCase();
-            const text = (data.text || '').toLowerCase();
+            const label = (data.chatFilename || filename).replace(/\.jsonl$/i, '').replace(/_/g, ' ').toLowerCase();
+            const text = (data.searchText || data.text || '').toLowerCase();
             const tagNames = getTagNamesForAvatar(data.metadata?.character?.avatar);
 
             return terms.every(term =>
@@ -678,6 +775,7 @@ async function renderArchivesTab(container, version) {
                 <div class="ss-archives-assigned" id="ss-archives-assigned">
                     ${caAssigned.length === 0 ? '<div class="ss-empty-sm">No archives assigned to this chat</div>' : caAssigned.map((a, i) => {
                         const data = allSummaries[a.chatFilename] || {};
+                        const needsReview = data.needsReview === true || isArchivePendingReview(a.chatFilename);
                         const date = data.lastGenerated ? new Date(data.lastGenerated).toLocaleDateString() : '';
                         const preview = data.text?.length > 50 ? data.text.substring(0, 47) + '...' : (data.text || '');
                         return `
@@ -687,7 +785,7 @@ async function renderArchivesTab(container, version) {
                                 <button class="ss-btn-icon ss-archive-move" data-dir="down" ${i === caAssigned.length - 1 ? 'disabled' : ''}><i class="fa-solid fa-chevron-down"></i></button>
                             </div>
                             <span class="ss-archive-assigned-label">${escapeHtml(a.label)}</span>
-                            <span class="ss-archive-assigned-meta">${date}${date && preview ? ' · ' : ''}${escapeHtml(preview)}</span>
+                            <span class="ss-archive-assigned-meta">${needsReview ? 'Needs regeneration in source chat · Excluded from prompts' : needsBackboneReview(data) ? 'Edit and review the shared text to use it in prompts' : `${date}${date && preview ? ' · ' : ''}${escapeHtml(preview)}`}</span>
                             <button class="ss-btn-icon ss-archive-remove" title="Remove"><i class="fa-solid fa-xmark"></i></button>
                         </div>
                     `;}).join('')}
@@ -736,10 +834,11 @@ async function renderArchivesTab(container, version) {
 
 function renderArchiveRow(filename, data, assignedSet, hasChat) {
     const isAssigned = assignedSet.has(filename);
+    const needsReview = data.needsReview === true || isArchivePendingReview(filename);
     const charName = data.metadata?.character?.displayName || '';
     const date = data.lastGenerated ? new Date(data.lastGenerated).toLocaleDateString() : '';
     const preview = data.text?.length > 50 ? data.text.substring(0, 47) + '...' : (data.text || 'No text');
-    const label = filename.replace(/\.jsonl$/, '').replace(/_/g, ' ');
+    const label = (data.chatFilename || filename).replace(/\.jsonl$/, '').replace(/_/g, ' ');
 
     return `
         <div class="ss-archive-row ${isAssigned ? 'ss-archive-assigned' : ''}" data-filename="${escapeAttr(filename)}">
@@ -749,6 +848,7 @@ function renderArchiveRow(filename, data, assignedSet, hasChat) {
                     ${charName ? `<span>${escapeHtml(charName)}</span>` : ''}
                     ${date ? `<span>${date}</span>` : ''}
                     ${isAssigned ? '<span class="ss-archive-tag">assigned</span>' : ''}
+                    ${needsReview ? '<span class="ss-archive-tag">needs regeneration · excluded from prompts</span>' : needsBackboneReview(data) ? '<span class="ss-archive-tag">shared text needs review</span>' : ''}
                 </div>
                 <div class="ss-archive-row-preview">${escapeHtml(preview)}</div>
             </div>
@@ -831,7 +931,7 @@ function wireArchivesEvents(container) {
 
             try {
                 await deleteSummary(filename);
-                await flushStore();
+                await flushStore(filename);
                 removeArchive(filename);
                 updateContextArchivesPromptContent();
                 toastr.success('Comprehensive summary deleted');
@@ -881,7 +981,8 @@ async function showEditArchiveDialog(filename) {
     }
 
     const quotes = Array.isArray(entry.quotes) ? entry.quotes : [];
-    const label = filename.replace(/\.jsonl$/i, '').replace(/_/g, ' ');
+    const preview = (await getStore()).summaries[filename];
+    const label = (preview?.chatFilename || filename).replace(/\.jsonl$/i, '').replace(/_/g, ' ');
 
     // Build editor DOM
     const wrap = document.createElement('div');
@@ -890,11 +991,16 @@ async function showEditArchiveDialog(filename) {
         <div class="ss-archive-edit-title">${escapeHtml(label)}</div>
         <label class="ss-field-label">Summary</label>
         <textarea class="ss-textarea ss-archive-edit-text" rows="14"></textarea>
+        ${needsBackboneReview(entry) && !entry.needsReview ? `<label class="ss-field-label">Shared story backbone</label>
+            <textarea class="ss-textarea ss-archive-edit-backbone" rows="7"></textarea>
+            ${backboneReviewControl()}` : ''}
         <label class="ss-field-label" style="margin-top:10px;">Quotes (${quotes.length})</label>
         <div class="ss-archive-edit-quotes"></div>
     `;
     // Set values via .value to avoid HTML-escaping issues in the textarea
     wrap.querySelector('.ss-archive-edit-text').value = entry.text || '';
+    const backbone = wrap.querySelector('.ss-archive-edit-backbone');
+    if (backbone) backbone.value = entry.contextText || '';
 
     const quotesWrap = wrap.querySelector('.ss-archive-edit-quotes');
     if (quotes.length === 0) {
@@ -920,7 +1026,6 @@ async function showEditArchiveDialog(filename) {
         okButton: 'Save',
         cancelButton: 'Cancel',
         wide: true,
-        large: true,
     });
 
     if (!confirmed) return;
@@ -937,15 +1042,20 @@ async function showEditArchiveDialog(filename) {
     }).filter(q => q.text || q.speaker);
 
     const updates = { text: newText, edited: true };
+    if (backbone) {
+        updates.contextText = backbone.value.trim();
+        if (wrap.querySelector('.ss-backbone-reviewed').checked) updates.memoryPolicyVersion = 2;
+    }
     if (quotes.length > 0 || newQuotes.length > 0) updates.quotes = newQuotes;
 
-    const result = await updateSummary(filename, updates);
+    const isCurrentChat = filename === getActiveArchiveId();
+    const result = isCurrentChat ? await updateComprehensiveSummary(updates) : await updateSummary(filename, updates);
     if (!result) {
         toastr.error('Failed to save — summary no longer exists');
         return;
     }
 
-    await flushStore(); // persist immediately rather than waiting on debounce
+    if (!isCurrentChat) await flushStore();
     updateContextArchivesPromptContent(); // reflect edits in any assigned injection
     toastr.success('Archive updated');
     renderContent();
@@ -954,6 +1064,10 @@ async function showEditArchiveDialog(filename) {
 // ============================================================
 // Tab: Pinned Quotes
 // ============================================================
+
+const pinnedQuoteKey = quote => JSON.stringify([
+    quote.batchId, quote.characterMemoryId || '', quote.quoteIndex, quote.speaker, quote.text,
+]);
 
 function renderPinnedTab(container) {
     const context = getContext();
@@ -964,33 +1078,51 @@ function renderPinnedTab(container) {
 
     const pinned = getPinnedQuotes();
     const batches = getBatches();
+    if (context.chatId !== pinnedSelectionChatId) {
+        pinnedSelectionChatId = context.chatId;
+        selectedPinnedKeys.clear();
+    }
+    const availableKeys = new Set(pinned.map(pinnedQuoteKey));
+    for (const key of selectedPinnedKeys) if (!availableKeys.has(key)) selectedPinnedKeys.delete(key);
 
     if (pinned.length === 0) {
         container.innerHTML = `
             <div class="ss-tab-header">
                 <span class="ss-tab-title">Pinned Quotes</span>
+                <div class="ss-tab-actions">
+                    <button class="ss-btn ss-btn-accent" id="ss-browse-quotes"><i class="fa-solid fa-magnifying-glass"></i> Browse All Quotes</button>
+                </div>
             </div>
             <div class="ss-empty-state">
                 <i class="fa-solid fa-thumbtack"></i>
                 <p>No pinned quotes</p>
-                <p class="ss-empty-hint">Pin quotes from the batch editor to keep them always included in context.</p>
+                <p class="ss-empty-hint">Browse quotes from every existing batch and pin the ones you want to keep in context.</p>
             </div>
         `;
+        wirePinnedEvents(container);
         return;
     }
 
     container.innerHTML = `
         <div class="ss-tab-header">
-            <span class="ss-tab-title">Pinned Quotes</span>
-            <span class="ss-tab-subtitle">${pinned.length} quote${pinned.length !== 1 ? 's' : ''} — always in context</span>
+            <div><span class="ss-tab-title">Pinned Quotes</span>
+                <span class="ss-tab-subtitle">${pinned.length} quote${pinned.length !== 1 ? 's' : ''} — ${getSetting('sharedMemoryBudgetTokens') > 0 ? 'high priority within the shared allowance' : 'always in context'}</span></div>
+            <div class="ss-tab-actions">
+                <button class="ss-btn ss-btn-accent" id="ss-browse-quotes"><i class="fa-solid fa-magnifying-glass"></i> Browse All Quotes</button>
+            </div>
         </div>
+        <div class="ss-pinned-bulk"><label><input type="checkbox" id="ss-pinned-select-all" ${selectedPinnedKeys.size === pinned.length ? 'checked' : ''}> Select all</label>
+            <button class="ss-btn ss-btn-ghost" id="ss-pinned-unpin-selected" ${selectedPinnedKeys.size ? '' : 'disabled'}>Unpin selected (${selectedPinnedKeys.size})</button>
+            <button class="ss-btn ss-btn-ghost ss-btn-danger-text" id="ss-pinned-delete-selected" ${selectedPinnedKeys.size ? '' : 'disabled'}>Delete selected (${selectedPinnedKeys.size})</button></div>
         <div class="ss-pinned-list" id="ss-pinned-list">
             ${pinned.map(pq => {
                 const batch = batches[pq.batchIndex];
                 const rangeLabel = batch ? `msgs ${batch.startIndex + 1}–${batch.endIndex + 1}` : '';
+                const key = pinnedQuoteKey(pq);
                 return `
-                <div class="ss-pinned-item" data-batch-id="${pq.batchId}" data-quote-index="${pq.quoteIndex}" data-character-memory-id="${pq.characterMemoryId || ''}">
+                <div class="ss-pinned-item" data-batch-id="${pq.batchId}" data-quote-index="${pq.quoteIndex}" data-character-memory-id="${pq.characterMemoryId || ''}" data-key="${escapeHtml(key)}">
                     <div class="ss-pinned-item-header">
+                        <label class="ss-pinned-select" title="Select quote"><input type="checkbox" class="ss-pinned-item-select" ${selectedPinnedKeys.has(key) ? 'checked' : ''} aria-label="Select pinned quote"></label>
                         <span class="ss-pinned-speaker">${escapeHtml(pq.speaker)}</span>
                         <span class="ss-pinned-batch" title="${rangeLabel}">Batch ${pq.batchIndex + 1}${pq.characterMemoryId ? ' · character memory' : ''}</span>
                     </div>
@@ -1008,9 +1140,50 @@ function renderPinnedTab(container) {
 }
 
 function wirePinnedEvents(container) {
+    container.querySelector('#ss-browse-quotes')?.addEventListener('click', () => openQuoteBrowser(renderContent));
+    const refreshSelection = () => {
+        const count = selectedPinnedKeys.size;
+        const unpin = container.querySelector('#ss-pinned-unpin-selected');
+        const remove = container.querySelector('#ss-pinned-delete-selected');
+        if (unpin) { unpin.disabled = count === 0; unpin.textContent = `Unpin selected (${count})`; }
+        if (remove) { remove.disabled = count === 0; remove.textContent = `Delete selected (${count})`; }
+        const all = container.querySelector('#ss-pinned-select-all');
+        if (all) all.checked = count > 0 && count === container.querySelectorAll('.ss-pinned-item').length;
+    };
+    container.querySelector('#ss-pinned-select-all')?.addEventListener('change', (e) => {
+        for (const quote of getPinnedQuotes()) {
+            const key = pinnedQuoteKey(quote);
+            if (e.target.checked) selectedPinnedKeys.add(key);
+            else selectedPinnedKeys.delete(key);
+        }
+        container.querySelectorAll('.ss-pinned-item-select').forEach(input => { input.checked = e.target.checked; });
+        refreshSelection();
+    });
+    container.querySelector('#ss-pinned-list')?.addEventListener('change', (e) => {
+        if (!e.target.matches('.ss-pinned-item-select')) return;
+        const key = e.target.closest('.ss-pinned-item')?.dataset.key;
+        if (!key) return;
+        if (e.target.checked) selectedPinnedKeys.add(key);
+        else selectedPinnedKeys.delete(key);
+        refreshSelection();
+    });
+    const applyBulkQuoteAction = remove => {
+        const quotes = getPinnedQuotes().filter(quote => selectedPinnedKeys.has(pinnedQuoteKey(quote)));
+        if (!quotes.length) return;
+        if (!confirm(`${remove ? 'Delete' : 'Unpin'} ${quotes.length} selected quote(s) across batches?`)) return;
+        updatePinnedQuotes(quotes, { remove });
+        selectedPinnedKeys.clear();
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
+        updateBatchVisuals();
+        renderContent();
+    };
+    container.querySelector('#ss-pinned-unpin-selected')?.addEventListener('click', () => applyBulkQuoteAction(false));
+    container.querySelector('#ss-pinned-delete-selected')?.addEventListener('click', () => applyBulkQuoteAction(true));
     container.querySelector('#ss-pinned-list')?.addEventListener('click', async (e) => {
         const item = e.target.closest('.ss-pinned-item');
         if (!item) return;
+        if (e.target.closest('.ss-pinned-select')) return;
         const batchId = item.dataset.batchId;
         const quoteIndex = parseInt(item.dataset.quoteIndex, 10);
         const characterMemoryId = item.dataset.characterMemoryId || null;
@@ -1045,6 +1218,7 @@ function renderSettingsTab(container) {
     const lookBack = getSetting('lookBackBatches');
     const autoTagKeywords = getSetting('autoTagKeywords');
     const autoCharacterMemories = getSetting('autoCharacterMemories');
+    const emotionalRecallEnabled = getSetting('emotionalRecallEnabled');
     const keywordActivatedByDefault = getSetting('keywordActivatedByDefault');
     const enableCharacterRestrictions = getSetting('enableCharacterRestrictions');
     const maxSummaries = getSetting('maxSummariesInContext');
@@ -1058,6 +1232,7 @@ function renderSettingsTab(container) {
     const placement = getPromptSettings();
     const caPlacement = getCAPlacement();
     const caConfig = getCAConfig();
+    const sharedMemoryBudget = getSetting('sharedMemoryBudgetTokens');
 
     const dropdownWidth = '170px';
 
@@ -1145,6 +1320,15 @@ function renderSettingsTab(container) {
 
             <div class="ss-setting-item">
                 <div class="ss-setting-info">
+                    <div class="ss-setting-title">Emotional Recall</div>
+                    <div class="ss-setting-desc">Scores new batches during summarization and may recall one similar past reaction as subtext.</div>
+                </div>
+                <label class="ss-toggle"><input type="checkbox" id="ss-emotional-recall" ${emotionalRecallEnabled !== false ? 'checked' : ''}><span class="ss-toggle-slider"></span></label>
+            </div>
+            <div class="ss-divider"></div>
+
+            <div class="ss-setting-item">
+                <div class="ss-setting-info">
                     <div class="ss-setting-title">Auto-Generate Keywords</div>
                     <div class="ss-setting-desc">Requests recall keywords in the same summary-generation response.</div>
                 </div>
@@ -1192,6 +1376,13 @@ function renderSettingsTab(container) {
 
             <!-- ===== PROMPT INJECTION ===== -->
             <div class="ss-section-label"><i class="fa-solid fa-syringe"></i> Prompt Injection</div>
+
+            <div class="ss-setting-item">
+                <div class="ss-setting-info"><div class="ss-setting-title">Shared Memory Allowance</div>
+                    <div class="ss-setting-desc">Approximate cap for batches, character memories, pinned quotes, Lore, and Context Archives. Set to 0 to use their existing separate limits.</div></div>
+                <input type="number" class="ss-input-num" id="ss-shared-memory-budget" min="0" max="20000" step="500" value="${sharedMemoryBudget}">
+            </div>
+            <div class="ss-divider"></div>
 
             <div class="ss-setting-item">
                 <div class="ss-setting-info"><div class="ss-setting-title">Include Batch Summaries</div></div>
@@ -1249,9 +1440,18 @@ function wireSettingsEvents(container) {
     const $ = (sel) => container.querySelector(sel);
 
     // Toggles
-    $('#ss-enabled')?.addEventListener('change', (e) => toggleEnabled(e.target.checked));
+    $('#ss-enabled')?.addEventListener('change', (e) => {
+        toggleEnabled(e.target.checked);
+        updateSummarizerPromptContent();
+        updateBatchVisuals();
+    });
     $('#ss-auto')?.addEventListener('change', (e) => setSetting('auto', e.target.checked));
     $('#ss-auto-character-memories')?.addEventListener('change', (e) => setSetting('autoCharacterMemories', e.target.checked));
+    $('#ss-emotional-recall')?.addEventListener('change', (e) => {
+        setSetting('emotionalRecallEnabled', e.target.checked);
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
+    });
     $('#ss-auto-keywords')?.addEventListener('change', (e) => setSetting('autoTagKeywords', e.target.checked));
     $('#ss-keywords-default')?.addEventListener('change', (e) => setSetting('keywordActivatedByDefault', e.target.checked));
     $('#ss-character-restrictions')?.addEventListener('change', (e) => {
@@ -1262,17 +1462,21 @@ function wireSettingsEvents(container) {
     });
 
     // Numbers
-    const numHandler = (id, key, min, max) => {
+    const numHandler = (id, key, min, max, refreshSelection = false) => {
         $(id)?.addEventListener('change', (e) => {
             const v = Math.max(min, Math.min(max, parseInt(e.target.value) || min));
             setSetting(key, v); e.target.value = v;
+            if (refreshSelection) {
+                updateSummarizerPromptContent();
+                updateBatchVisuals();
+            }
         });
     };
     numHandler('#ss-buffer', 'autoBuffer', 0, 10);
     numHandler('#ss-lookback', 'lookBackBatches', 0, 5);
-    numHandler('#ss-max-sum', 'maxSummariesInContext', 3, 50);
-    numHandler('#ss-first-n', 'alwaysKeepFirstNBatches', 1, 10);
-    numHandler('#ss-last-n', 'alwaysKeepLastNBatches', 1, 10);
+    numHandler('#ss-max-sum', 'maxSummariesInContext', 3, 50, true);
+    numHandler('#ss-first-n', 'alwaysKeepFirstNBatches', 1, 10, true);
+    numHandler('#ss-last-n', 'alwaysKeepLastNBatches', 1, 10, true);
 
     $('#ss-batch-size')?.addEventListener('change', async (e) => {
         const previous = getBatchSize();
@@ -1319,11 +1523,22 @@ function wireSettingsEvents(container) {
     });
 
     // Prompt injection toggle
+    $('#ss-shared-memory-budget')?.addEventListener('change', (e) => {
+        const raw = parseInt(e.target.value, 10) || 0;
+        const value = raw <= 0 ? 0 : Math.max(1200, Math.min(20000, raw));
+        setSetting('sharedMemoryBudgetTokens', value);
+        e.target.value = value;
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
+        updateContextArchivesPromptContent();
+        updateBatchVisuals();
+    });
     $('#ss-include-prompts')?.addEventListener('change', async (e) => {
         setPromptSetting('includeInPrompts', e.target.checked);
         const details = container.querySelector('#ss-injection-details');
         if (details) details.style.display = e.target.checked ? '' : 'none';
         await refreshSummarizerPrompt();
+        updateBatchVisuals();
     });
 
     // Display
@@ -1342,11 +1557,15 @@ function wireSettingsEvents(container) {
         const details = container.querySelector('#ss-ca-details');
         if (details) details.style.display = e.target.checked ? '' : 'none';
         updateContextArchivesPromptContent();
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
     });
     $('#ss-ca-tokens')?.addEventListener('change', (e) => {
         const v = Math.max(500, Math.min(10000, parseInt(e.target.value) || 2000));
         setCAConfig('maxTokens', v); e.target.value = v;
         updateContextArchivesPromptContent();
+        invalidateSummarizerPromptCache();
+        updateSummarizerPromptContent();
     });
     $('#ss-ca-overflow')?.addEventListener('change', (e) => {
         setCAConfig('overflowStrategy', e.target.value);
@@ -1360,11 +1579,11 @@ function wireSettingsEvents(container) {
 async function populateConnectionProfiles() {
     const select = document.getElementById('ss-conn-profile');
     if (!select) return;
+    const ctx = getContext();
+    const current = getSetting('connectionProfile');
     try {
-        const ctx = getContext();
         const result = await ctx.executeSlashCommandsWithOptions('/profile-list');
         const profiles = JSON.parse(result.pipe);
-        const current = getSetting('connectionProfile');
         profiles.forEach(name => {
             const opt = document.createElement('option');
             opt.value = name; opt.textContent = name;
@@ -1372,6 +1591,7 @@ async function populateConnectionProfiles() {
             select.appendChild(opt);
         });
     } catch { /* profiles not available */ }
+    appendModelOnlyOptions(select, ctx, current);
 }
 
 // ============================================================

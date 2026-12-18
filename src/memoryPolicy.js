@@ -224,13 +224,23 @@ export function isBackboneBatch(batch) {
         && policy.restriction.tagMode === TAG_DELIVERY_MODES.ANY;
 }
 
+/** Whether an edit changes inclusion in the prompt-safe comprehensive backbone. */
+export function hasBackboneEligibilityChanged(previous, next) {
+    return isBackboneBatch(previous) !== isBackboneBatch(next);
+}
+
 export function hasSpecialMemoryPolicy(batch) {
     return !isBackboneBatch(batch);
 }
 
+// Version one did not record whether generation saw private memories or live chat.
+export function needsBackboneReview(entry) {
+    return Number(entry?.memoryPolicyVersion) === 1;
+}
+
 /** Policy-aware archives must never fall back to their complete, scoped recap. */
 export function getPromptSafeArchiveText(entry) {
-    if (!entry || typeof entry !== 'object') return '';
+    if (!entry || typeof entry !== 'object' || entry.needsReview === true || needsBackboneReview(entry)) return '';
     return Number(entry.memoryPolicyVersion) >= 1
         ? String(entry.contextText || '')
         : String(entry.text || '');

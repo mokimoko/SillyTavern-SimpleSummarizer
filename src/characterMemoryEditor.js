@@ -147,6 +147,12 @@ function buildMemory(memory) {
                         <option value="instruction-only" ${memory.delivery === CHARACTER_MEMORY_DELIVERY.INSTRUCTION_ONLY ? 'selected' : ''}>Instruction only</option>
                     </select>
                 </label>
+                <label>Personal importance
+                    <select class="text_pole summarizer-character-memory-importance" title="How much this matters to the people listed in Known by. Can raise recall priority above the batch's story importance.">
+                        <option value="" ${memory.personalImportance === null ? 'selected' : ''}>Use batch importance</option>
+                        ${Array.from({ length: 10 }, (_, index) => index + 1).map(value => `<option value="${value}" ${memory.personalImportance === value ? 'selected' : ''}>${value}${value === 1 ? ' · Minor' : value === 5 ? ' · Meaningful' : value === 10 ? ' · Defining' : ''}</option>`).join('')}
+                    </select>
+                </label>
                 ${buildChoicePicker('Linked active cards', cardOptions, 'Choose characters…', 'cards')}
                 <label>Tag delivery
                     <select class="text_pole summarizer-character-memory-tag-mode">
@@ -342,6 +348,7 @@ export function setupCharacterMemoryEditor(overlay, memories) {
         collect: () => normalizeCharacterMemories([...container.querySelectorAll('.summarizer-character-memory')].map(item => ({
             id: item.dataset.memoryId,
             text: item.querySelector('.summarizer-character-memory-text').value.trim(),
+            personalImportance: item.querySelector('.summarizer-character-memory-importance').value,
             knownBy: {
                 names: normalizeIdentityNames(item.querySelector('.summarizer-character-memory-names').value),
                 cards: checkedValues(item, '.summarizer-character-memory-card-choice'),

@@ -51,6 +51,7 @@ export function normalizeCharacterMemory(value, index = 0) {
     return {
         id: String(source.id || `cm_${index}`),
         text: String(source.text ?? '').trim(),
+        personalImportance: normalizePersonalImportance(source.personalImportance),
         knownBy: {
             names: normalizeIdentityNames(knownBy.names),
             cards: uniqueStrings(knownBy.cards).slice(0, 20),
@@ -77,6 +78,17 @@ export function normalizeCharacterMemories(value) {
         .map((memory, index) => normalizeCharacterMemory(memory, index))
         .filter(memory => memory.text && memory.knownBy.names.length > 0)
         .slice(0, 12);
+}
+
+export function normalizePersonalImportance(value) {
+    const number = Number(value);
+    return value !== null && value !== '' && Number.isInteger(number) && number >= 1 && number <= 10 ? number : null;
+}
+
+/** Personal weight can raise an eligible memory's priority without lowering story importance. */
+export function getCharacterMemoryImportance(memory, batchImportance = 5) {
+    return Math.max(normalizePersonalImportance(batchImportance) ?? 5,
+        normalizePersonalImportance(memory?.personalImportance) ?? 1);
 }
 
 function getTagBody(text, tagName) {
@@ -111,20 +123,28 @@ export function parseCharacterMemoryBlocks(rawText) {
         const text = getTagBody(body, 'text');
         const quotesText = getTagBody(body, 'quotes');
         if (!text || names.length === 0) continue;
-        results.push({ text, names, quotesText });
+        results.push({ text, names, quotesText,
+            personalImportance: normalizePersonalImportance(getTagBody(body, 'personal_importance')) });
     }
     return results;
 }
 
-export function parseQuoteLines(quotesText, { userName = 'User', characterName = 'Character' } = {}) {
+export function normalizeQuoteSpeaker(value) {
+    const name = String(value ?? '').trim();
+    const wrapped = name.match(/^\[([^\[\]]+)\]$/u);
+    return wrapped?.[1].trim() || name;
+}
+
+export function parseQuoteLines(quotesText, { userName = 'User' } = {}) {
     if (!quotesText || String(quotesText).trim().toLocaleLowerCase() === 'none') return [];
     const quotes = [];
     for (const line of String(quotesText).split('\n').filter(Boolean)) {
         const match = line.match(/^(.+?):\s*["“](.+?)["”]\s*(?:\((.+?)\))?$/);
         if (!match) continue;
-        let speaker = match[1].trim();
+        let speaker = normalizeQuoteSpeaker(match[1]);
+        if (!speaker) continue;
         if (speaker.toLocaleUpperCase() === 'USER') speaker = userName;
-        if (speaker.toLocaleUpperCase() === 'CHARACTER') speaker = characterName;
+        if (speaker.toLocaleUpperCase() === 'CHARACTER') continue;
         quotes.push({
             speaker,
             text: match[2].trim(),
@@ -140,9 +160,10 @@ const identityKey = (value) => String(value ?? '')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 
-/** Resolve only exact, unique active-card names. Ambiguous names are never guessed. */
-export function resolveCharacterMemoryIdentities(memories, candidates = [], personaName = '') {
+/** Preserve narrative identities while binding them to active cards for delivery. */
+export function resolveCharacterMemoryIdentities(memories, candidates = [], personaName = '', narrativeText = '') {
     const personaKey = identityKey(personaName);
+    const narrativeKey = ` ${identityKey(narrativeText)} `;
     const byName = new Map();
     for (const candidate of candidates || []) {
         const key = identityKey(candidate?.name);
@@ -153,7 +174,11 @@ export function resolveCharacterMemoryIdentities(memories, candidates = [], pers
 
     return (memories || []).map((memory, index) => {
         const names = normalizeIdentityNames(memory.names || memory.knownBy?.names)
-            .map(name => identityKey(name) === 'user' && personaName ? personaName : name);
+            .filter(name => {
+                const key = identityKey(name);
+                if (key === 'user' || (personaKey && key === personaKey)) return false;
+                return !narrativeText || !byName.has(key) || narrativeKey.includes(` ${key} `);
+            });
         const cards = [];
         const unresolvedNames = [];
         const ambiguousNames = [];
@@ -163,11 +188,13 @@ export function resolveCharacterMemoryIdentities(memories, candidates = [], pers
             const matches = byName.get(key) || [];
             if (matches.length === 1) cards.push(matches[0].avatar);
             else if (matches.length > 1) ambiguousNames.push(name);
+            else if (candidates.length === 1) cards.push(candidates[0].avatar);
             else unresolvedNames.push(name);
         }
         return normalizeCharacterMemory({
             id: `cm_${index}`,
             text: memory.text,
+            personalImportance: memory.personalImportance,
             knownBy: { names, cards },
             delivery: CHARACTER_MEMORY_DELIVERY.AUTO,
             quotes: memory.quotes || [],
@@ -175,7 +202,7 @@ export function resolveCharacterMemoryIdentities(memories, candidates = [], pers
             unresolvedNames,
             ambiguousNames,
         }, index);
-    });
+    }).filter(memory => memory.knownBy.names.length > 0);
 }
 
 export function getCharacterMemoryKnowledge(memory) {

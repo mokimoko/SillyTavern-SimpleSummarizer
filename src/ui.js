@@ -8,7 +8,6 @@ import {
     updateBatch,
     deleteBatch,
     getSetting,
-    getBatchesToInject,
     toggleQuotePin,
 } from './storage.js';
 import {
@@ -24,11 +23,9 @@ import {
 import { regenerateBatch } from './generator.js';
 import { normalizeCharacterMemories } from './characterMemories.js';
 import { renderCharacterMemoryEditor, setupCharacterMemoryEditor } from './characterMemoryEditor.js';
-import { getRecentSceneQuery, invalidateSummarizerPromptCache, updateSummarizerPromptContent } from './promptInjection.js';
-
-function getMessageDiv(index) {
-    return $(`#chat .mes[mesid="${index}"]`);
-}
+import { normalizeEmotionalMemories } from './emotionalMemory.js';
+import { renderEmotionalMemoryEditor, setupEmotionalMemoryEditor } from './emotionalMemoryEditor.js';
+import { getInjectedBatchIds, invalidateSummarizerPromptCache, updateSummarizerPromptContent } from './promptInjection.js';
 
 let batchVisualTimer = null;
 
@@ -51,36 +48,35 @@ export function updateBatchVisuals() {
     }
 
     const batches = getBatches();
-    const injectedBatches = getBatchesToInject(getContext().chat.length, getRecentSceneQuery());
-    const injectedIds = new Set(injectedBatches.map(b => b.id));
-    const currentBatchIds = new Set(batches.map(b => b.id));
-
-    // Remove indicators for batches that no longer exist
-    $('.batch-summary-indicator').each(function () {
-        const batchId = $(this).data('batch-id');
-        if (!currentBatchIds.has(batchId)) $(this).remove();
-    });
+    const rendered = new Map();
+    let firstRendered = Infinity;
+    for (const node of document.querySelectorAll('#chat .mes[mesid]')) {
+        const id = Number(node.getAttribute('mesid'));
+        rendered.set(id, node);
+        firstRendered = Math.min(firstRendered, id);
+    }
+    const indicators = new Map();
+    for (const node of document.querySelectorAll('#chat .batch-summary-indicator')) {
+        indicators.set(node.dataset.batchId, node);
+    }
+    const injectedIds = getInjectedBatchIds();
+    const style = getSetting('summaryDisplayStyle');
 
     batches.forEach((batch, index) => {
-        let displayIndex = (batch.type === 'history') ? 1 : batch.endIndex;
-        let $messageDiv = getMessageDiv(displayIndex);
-
-        if (!$messageDiv.length && batch.type !== 'history') {
-            for (let i = batch.endIndex - 1; i >= batch.startIndex; i--) {
-                $messageDiv = getMessageDiv(i);
-                if ($messageDiv.length) { displayIndex = i; break; }
-            }
+        let message = rendered.get(batch.type === 'history' ? 1 : batch.endIndex);
+        if (!message && batch.type !== 'history') {
+            const first = Math.max(batch.startIndex, firstRendered);
+            for (let i = batch.endIndex - 1; i >= first && !message; i--) message = rendered.get(i);
         }
-
-        if (!$messageDiv.length) return;
+        if (!message) return;
 
         const isInjected = injectedIds.has(batch.id);
         const isDirty = batch.dirty;
         const isEdited = batch.edited;
-        const style = getSetting('summaryDisplayStyle');
 
         let statusIcon = '';
         if (isDirty) statusIcon = '<span class="batch-status-dirty" title="Needs regeneration">⚠️</span>';
+        else if (batch.suppressed) statusIcon = '<span title="Suppressed; Process All will skip this batch">⏸️</span>';
         else if (isEdited) statusIcon = '<span class="batch-status-edited" title="Manually edited">✏️</span>';
 
         const injectedIndicator = isInjected ? '<span class="batch-status-injected" title="Currently in context">📌</span>' : '';
@@ -89,8 +85,9 @@ export function updateBatchVisuals() {
         if (batch.type === 'history') typeLabel = ' (Past History)';
         else if (batch.type === 'establishment') typeLabel = ' (Setup)';
 
-        const summaryText = style === 'full' ? batch.summary :
-            (batch.summary.length > 100 ? batch.summary.substring(0, 97) + '...' : batch.summary);
+        const summaryText = batch.suppressed && !batch.dirty ? 'Suppressed — regenerate manually or delete to allow processing.'
+            : style === 'full' ? batch.summary :
+                (batch.summary.length > 100 ? batch.summary.substring(0, 97) + '...' : batch.summary);
 
         const quoteCount = batch.quotes?.length || 0;
         const pinnedCount = batch.quotes?.filter(q => q.pinned)?.length || 0;
@@ -98,19 +95,17 @@ export function updateBatchVisuals() {
             ? `<span class="batch-quote-count" title="${quoteCount} memorable quote${quoteCount !== 1 ? 's' : ''}${pinnedCount > 0 ? `, ${pinnedCount} pinned` : ''}">💬 ${quoteCount}${pinnedCount > 0 ? ` <i class="fa-solid fa-thumbtack batch-pin-indicator"></i>${pinnedCount}` : ''}</span>`
             : '';
 
-        let $indicator = $messageDiv.find('.batch-summary-indicator').filter(function () {
-            return $(this).attr('data-batch-id') === String(batch.id);
-        });
+        const id = String(batch.id);
+        let $indicator = $(indicators.get(id));
+        indicators.delete(id);
 
-        if ($indicator.length > 0) {
-            $indicator.attr('class', `batch-summary-indicator ${isInjected ? 'batch-injected' : ''} ${isDirty ? 'batch-dirty' : ''}`);
-            $indicator.find('.batch-label').html(`Batch ${index + 1}${typeLabel} ${injectedIndicator} ${statusIcon} ${quoteIndicator}`);
-            $indicator.find('.batch-summary-text').text(summaryText);
-        } else {
+        const className = `batch-summary-indicator ${isInjected ? 'batch-injected' : ''} ${isDirty ? 'batch-dirty' : ''}`;
+        const label = `Batch ${index + 1}${typeLabel} ${injectedIndicator} ${statusIcon} ${quoteIndicator}`;
+        if (!$indicator.length) {
             $indicator = $(`
-                <div class="batch-summary-indicator ${isInjected ? 'batch-injected' : ''} ${isDirty ? 'batch-dirty' : ''}" data-batch-id="${escapeHtmlValue(batch.id)}">
+                <div data-batch-id="${escapeHtmlValue(batch.id)}">
                     <div class="batch-header">
-                        <span class="batch-label">Batch ${index + 1}${typeLabel} ${injectedIndicator} ${statusIcon} ${quoteIndicator}</span>
+                        <span class="batch-label"></span>
                         <div class="batch-actions">
                             <button class="batch-btn batch-edit-btn" title="Edit summary"><i class="fa-solid fa-pen"></i></button>
                             <button class="batch-btn batch-regenerate-btn" title="Regenerate summary"><i class="fa-solid fa-refresh"></i></button>
@@ -120,24 +115,39 @@ export function updateBatchVisuals() {
                     <div class="batch-summary-text"></div>
                 </div>
             `);
-            $indicator.find('.batch-summary-text').text(summaryText);
-            $messageDiv.find('.mes_text').after($indicator);
         }
+        if ($indicator[0].className !== className) $indicator[0].className = className;
+        if ($indicator.data('summaryLabel') !== label) {
+            $indicator.find('.batch-label').html(label);
+            $indicator.data('summaryLabel', label);
+        }
+        const body = $indicator[0].querySelector('.batch-summary-text');
+        if (body.textContent !== summaryText) body.textContent = summaryText;
+        if ($indicator[0].closest('.mes') !== message) $(message).find('.mes_text').after($indicator);
     });
 
+    for (const node of indicators.values()) node.remove();
     attachBatchEventHandlers();
 }
 
 function attachBatchEventHandlers() {
-    $('.batch-edit-btn').off('click').on('click', async function (e) {
+    const $chat = $('#chat');
+    if (!$chat.length || $chat.data('summarizerBatchActions')) return;
+    $chat.data('summarizerBatchActions', true);
+    $chat.on('click', '.batch-summary-indicator .batch-edit-btn', async function (e) {
         e.stopPropagation();
         await showEditBatchDialog($(this).closest('.batch-summary-indicator').data('batch-id'));
     });
-    $('.batch-regenerate-btn').off('click').on('click', async function (e) {
+    $chat.on('click', '.batch-summary-indicator .batch-regenerate-btn', async function (e) {
         e.stopPropagation();
-        await handleRegenerateBatch($(this).closest('.batch-summary-indicator').data('batch-id'));
+        this.disabled = true;
+        try {
+            await handleRegenerateBatch($(this).closest('.batch-summary-indicator').data('batch-id'));
+        } finally {
+            this.disabled = false;
+        }
     });
-    $('.batch-delete-btn').off('click').on('click', async function (e) {
+    $chat.on('click', '.batch-summary-indicator .batch-delete-btn', async function (e) {
         e.stopPropagation();
         await handleDeleteBatch($(this).closest('.batch-summary-indicator').data('batch-id'));
     });
@@ -157,6 +167,7 @@ export async function showEditBatchDialog(batchId, onSave) {
     const knowledge = normalizeKnowledge(batch.knowledge);
     const restriction = normalizeRestriction(batch.restriction);
     const characterMemories = normalizeCharacterMemories(batch.characterMemories);
+    const emotionalMemories = normalizeEmotionalMemories(batch.emotionalMemories);
     const importance = Number.isFinite(batch.importance) ? Math.max(1, Math.min(10, Math.round(batch.importance))) : 5;
     const memoryPolicy = getBatchMemoryPolicy(batch);
     const foundationKeywordProtection = memoryPolicy.keywordProtectionReason === 'foundation';
@@ -169,18 +180,23 @@ export async function showEditBatchDialog(batchId, onSave) {
     }
 
     const overlay = createModal(`Edit Batch ${batchIndex + 1} <span class="notes" style="font-weight: 400; margin-left: 8px;">Messages ${batch.startIndex + 1}–${batch.endIndex + 1}</span>`, `
-        <div class="summarizer-batch-editor-grid">
-            <section class="summarizer-batch-editor-main">
+        <div class="summarizer-batch-editor-tabs" role="tablist" aria-label="Batch editor sections">
+            <button type="button" id="summarizer-batch-tab" class="summarizer-batch-editor-tab is-active" role="tab" aria-selected="true" aria-controls="summarizer-batch-panel" data-batch-editor-tab="batch">Batch</button>
+            <button type="button" id="summarizer-character-memory-tab" class="summarizer-batch-editor-tab" role="tab" aria-selected="false" aria-controls="summarizer-character-memory-panel" tabindex="-1" data-batch-editor-tab="character-memory">Character Memory</button>
+        </div>
+
+        <div class="summarizer-batch-editor-panels">
+            <section id="summarizer-batch-panel" role="tabpanel" aria-labelledby="summarizer-batch-tab" data-batch-editor-panel="batch">
+                <div class="summarizer-batch-editor-grid">
+                    <section class="summarizer-batch-editor-main">
                 <div class="summarizer-editor-section-header">
                     <label for="summarizer-edit-textarea"><strong>Summary</strong></label>
                 </div>
                 <textarea id="summarizer-edit-textarea" class="text_pole" rows="10"></textarea>
 
-                ${renderCharacterMemoryEditor()}
-
                 <div class="summarizer-memory-panel">
                     <div class="summarizer-memory-panel-title"><i class="fa-solid fa-brain"></i> Advanced Whole-Batch Behavior</div>
-                    <div class="summarizer-memory-hint">These legacy controls scope the entire batch. Prefer character memories above for private details.</div>
+                    <div class="summarizer-memory-hint">These legacy controls scope the entire batch. Use Character Memory for private details.</div>
 
                     <div class="summarizer-memory-field">
                         <div class="summarizer-memory-label-row">
@@ -263,14 +279,25 @@ export async function showEditBatchDialog(batchId, onSave) {
                         </div>
                     </details>
                 </div>
-            </section>
+                    </section>
 
-            <section class="summarizer-batch-editor-quotes">
+                    <section class="summarizer-batch-editor-quotes">
                 <div class="summarizer-editor-section-header">
                     <label><strong>Memorable Quotes</strong></label>
-                    <button id="summarizer-add-quote" class="menu_button"><i class="fa-solid fa-plus"></i> Add Quote</button>
+                    <div class="summarizer-quote-bulk-actions"><label><input type="checkbox" id="summarizer-select-all-quotes"> Select all</label>
+                        <button id="summarizer-delete-selected-quotes" class="menu_button" disabled>Remove selected (0)</button>
+                        <button id="summarizer-add-quote" class="menu_button"><i class="fa-solid fa-plus"></i> Add Quote</button></div>
                 </div>
                 <div id="summarizer-quotes-container">${quotesHTML}</div>
+                    </section>
+                </div>
+            </section>
+
+            <section id="summarizer-character-memory-panel" role="tabpanel" aria-labelledby="summarizer-character-memory-tab" data-batch-editor-panel="character-memory" hidden>
+                <div class="summarizer-batch-memory-grid">
+                    ${renderCharacterMemoryEditor()}
+                    ${renderEmotionalMemoryEditor()}
+                </div>
             </section>
         </div>
     `, [
@@ -282,6 +309,35 @@ export async function showEditBatchDialog(batchId, onSave) {
     overlay.querySelector('#summarizer-keywords').value = normalizeKeywords(batch.keywords).join(', ');
     overlay.querySelector('#summarizer-known-names').value = knowledge.names.join(', ');
     const characterMemoryEditor = setupCharacterMemoryEditor(overlay, characterMemories);
+    const emotionalMemoryEditor = setupEmotionalMemoryEditor(overlay, emotionalMemories);
+
+    const editorTabs = [...overlay.querySelectorAll('[data-batch-editor-tab]')];
+    const editorPanels = [...overlay.querySelectorAll('[data-batch-editor-panel]')];
+    const activateEditorTab = tabName => {
+        editorTabs.forEach(tab => {
+            const active = tab.dataset.batchEditorTab === tabName;
+            tab.classList.toggle('is-active', active);
+            tab.setAttribute('aria-selected', String(active));
+            tab.tabIndex = active ? 0 : -1;
+        });
+        editorPanels.forEach(panel => {
+            panel.hidden = panel.dataset.batchEditorPanel !== tabName;
+        });
+    };
+    editorTabs.forEach((tab, index) => {
+        tab.addEventListener('click', () => activateEditorTab(tab.dataset.batchEditorTab));
+        tab.addEventListener('keydown', event => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            let nextIndex = index;
+            if (event.key === 'Home') nextIndex = 0;
+            if (event.key === 'End') nextIndex = editorTabs.length - 1;
+            if (event.key === 'ArrowLeft') nextIndex = (index - 1 + editorTabs.length) % editorTabs.length;
+            if (event.key === 'ArrowRight') nextIndex = (index + 1) % editorTabs.length;
+            editorTabs[nextIndex].focus();
+            activateEditorTab(editorTabs[nextIndex].dataset.batchEditorTab);
+        });
+    });
 
     const importanceInput = overlay.querySelector('#summarizer-importance');
     const importanceOutput = overlay.querySelector('#summarizer-importance-value');
@@ -394,6 +450,8 @@ export async function showEditBatchDialog(batchId, onSave) {
         const newKeywords = normalizeKeywords(overlay.querySelector('#summarizer-keywords').value);
         const newCharacterMemories = characterMemoryEditor.collect();
         const characterMemoriesChanged = JSON.stringify(newCharacterMemories) !== JSON.stringify(characterMemories);
+        const newEmotionalMemories = emotionalMemoryEditor.collect();
+        const emotionalMemoriesChanged = JSON.stringify(newEmotionalMemories) !== JSON.stringify(emotionalMemories);
         const newKnowledge = normalizeKnowledge({
             mode: overlay.querySelector('#summarizer-knowledge-mode').value,
             characters: selectedValues('.summarizer-known-card'),
@@ -417,11 +475,15 @@ export async function showEditBatchDialog(batchId, onSave) {
                 characterMemories: newCharacterMemories,
                 characterMemoriesManuallyEdited: batch.characterMemoriesManuallyEdited === true
                     || characterMemoriesChanged,
+                emotionalMemories: newEmotionalMemories,
+                emotionalMemoriesManuallyEdited: batch.emotionalMemoriesManuallyEdited === true
+                    || emotionalMemoriesChanged,
                 keywordActivated: overlay.querySelector('#summarizer-keyword-activated').checked,
                 keywordActivationManual: batch.keywordActivationManual === true || keywordChoiceChanged,
                 knowledge: newKnowledge,
                 restriction: newRestriction,
                 edited: true,
+                suppressed: false,
                 dirty: false,
             });
             invalidateSummarizerPromptCache();
@@ -590,16 +652,14 @@ function setupMemoryPicker(overlay, id, inputSelector, enabled, emptyLabel, onCh
 async function handleRegenerateBatch(batchId) {
     const $indicator = $(`.batch-summary-indicator[data-batch-id="${batchId}"]`);
     const $summaryText = $indicator.find('.batch-summary-text');
-    const originalText = $summaryText.text();
     $summaryText.text('Regenerating...');
     try {
-        await regenerateBatch(batchId);
-        updateBatchVisuals();
-        toastr.success('Batch summary regenerated');
+        if (await regenerateBatch(batchId)) toastr.success('Batch summary regenerated');
     } catch (error) {
         console.error('Failed to regenerate batch:', error);
         toastr.error('Failed to regenerate summary: ' + error.message);
-        $summaryText.text(originalText);
+    } finally {
+        updateBatchVisuals();
     }
 }
 
@@ -608,7 +668,7 @@ async function handleDeleteBatch(batchId) {
     const batch = batches.find(b => b.id === batchId);
     if (!batch) return;
     const batchIndex = batches.indexOf(batch);
-    if (!confirm(`Delete summary for Batch ${batchIndex + 1}?\n\nMessages ${batch.startIndex + 1} - ${batch.endIndex + 1} will not be summarized.`)) return;
+    if (!confirm(`Delete summary for Batch ${batchIndex + 1}?\n\nUntouched AI Lore from this batch will be removed. Process All or auto-mode can regenerate messages ${batch.startIndex + 1} - ${batch.endIndex + 1} later. To keep a batch skipped, use Suppress in the Batches tab.`)) return;
     deleteBatch(batchId);
     updateBatchVisuals();
     toastr.success('Batch summary deleted');
@@ -618,7 +678,7 @@ async function handleDeleteBatch(batchId) {
 // Progress Dialog
 // ============================================================
 
-export function showProgressDialog() {
+export function showProgressDialog({ canContinueInBackground = false, onContinueInBackground = null, onCancel = null } = {}) {
     const overlay = document.createElement('div');
     overlay.className = 'summarizer-modal-overlay';
     overlay.innerHTML = `
@@ -635,6 +695,10 @@ export function showProgressDialog() {
             </div>
             <div class="summarizer-modal-footer">
                 <span style="flex:1"></span>
+                <button class="summarizer-progress-background" ${canContinueInBackground ? '' : 'disabled'}
+                    title="${canContinueInBackground ? 'Close the Summarizer and keep processing' : 'Background processing requires a valid Connection Manager profile'}">
+                    <i class="fa-solid fa-window-minimize"></i> Continue in Background
+                </button>
                 <button class="summarizer-progress-cancel"><i class="fa-solid fa-xmark"></i> Cancel</button>
             </div>
         </div>
@@ -642,16 +706,29 @@ export function showProgressDialog() {
     document.body.appendChild(overlay);
 
     let cancelled = false;
-    overlay.querySelector('.summarizer-progress-cancel').addEventListener('click', () => { cancelled = true; overlay.remove(); });
+    let backgrounded = false;
+    overlay.querySelector('.summarizer-progress-cancel').addEventListener('click', () => {
+        cancelled = true;
+        overlay.remove();
+        onCancel?.();
+    });
+    overlay.querySelector('.summarizer-progress-background').addEventListener('click', () => {
+        if (!canContinueInBackground) return;
+        backgrounded = true;
+        overlay.remove();
+        onContinueInBackground?.();
+    });
 
     return {
         updateProgress: (current, total, type) => {
+            if (cancelled || backgrounded || !overlay.isConnected) return;
             const percent = Math.round((current / total) * 100);
             overlay.querySelector('.summarizer-progress-fill').style.width = percent + '%';
             overlay.querySelector('.summarizer-progress-text').textContent = `Processing ${type} ${current} of ${total}...`;
             overlay.querySelector('.summarizer-progress-count').textContent = `${percent}%`;
         },
         isCancelled: () => cancelled,
+        isBackgrounded: () => backgrounded,
         close: () => overlay.remove(),
     };
 }
@@ -690,12 +767,17 @@ export function showIndeterminateProgress(title = 'Generating...') {
 // Shared helpers
 // ============================================================
 
+const pinQuoteTitle = () => getSetting('sharedMemoryBudgetTokens') > 0
+    ? 'Pin quote — high priority within the shared allowance'
+    : 'Pin quote — always include in context';
+
 function buildQuoteItemHTML(quote, idx) {
     const isPinned = quote.pinned || false;
     return `
         <div class="summarizer-quote-item ${isPinned ? 'summarizer-quote-pinned' : ''}" data-index="${idx}">
+            <input type="checkbox" class="summarizer-quote-select" aria-label="Select quote ${idx + 1}">
             <input type="text" class="text_pole summarizer-quote-speaker" placeholder="Speaker" value="${escapeHtmlValue(quote.speaker)}">
-            <button class="summarizer-quote-pin${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin quote' : 'Pin quote — always include in context'}">
+            <button class="summarizer-quote-pin${isPinned ? ' pinned' : ''}" title="${isPinned ? 'Unpin quote' : pinQuoteTitle()}">
                 <i class="fa-solid fa-thumbtack"></i>
             </button>
             <textarea class="text_pole summarizer-quote-text" placeholder="Quote text" rows="2">${escapeHtmlValue(quote.text)}</textarea>
@@ -717,6 +799,33 @@ function collectQuotes(overlay) {
 }
 
 function setupQuoteHandlers(overlay, containerSel, addBtnSel, batchId = null) {
+    const quoteContainer = overlay.querySelector(containerSel);
+    const selectAll = overlay.querySelector('#summarizer-select-all-quotes');
+    const deleteSelected = overlay.querySelector('#summarizer-delete-selected-quotes');
+    const refreshSelection = () => {
+        const items = [...quoteContainer.querySelectorAll('.summarizer-quote-item')];
+        const selected = items.filter(item => item.querySelector('.summarizer-quote-select')?.checked);
+        selectAll.checked = items.length > 0 && selected.length === items.length;
+        deleteSelected.disabled = selected.length === 0;
+        deleteSelected.textContent = `Remove selected (${selected.length})`;
+    };
+    selectAll.addEventListener('change', () => {
+        quoteContainer.querySelectorAll('.summarizer-quote-select').forEach(input => { input.checked = selectAll.checked; });
+        refreshSelection();
+    });
+    quoteContainer.addEventListener('change', (e) => {
+        if (e.target.matches('.summarizer-quote-select')) refreshSelection();
+    });
+    deleteSelected.addEventListener('click', () => {
+        const selected = [...quoteContainer.querySelectorAll('.summarizer-quote-item')]
+            .filter(item => item.querySelector('.summarizer-quote-select')?.checked);
+        if (!selected.length || !confirm(`Remove ${selected.length} selected quote(s) from this batch editor? Save to apply the change.`)) return;
+        selected.forEach(item => item.remove());
+        if (!quoteContainer.querySelector('.summarizer-quote-item')) {
+            quoteContainer.innerHTML = '<p class="summarizer-empty-quotes">No memorable quotes</p>';
+        }
+        refreshSelection();
+    });
     overlay.querySelector(addBtnSel).addEventListener('click', () => {
         const container = overlay.querySelector(containerSel);
         const emptyMsg = container.querySelector('.summarizer-empty-quotes');
@@ -724,14 +833,16 @@ function setupQuoteHandlers(overlay, containerSel, addBtnSel, batchId = null) {
         const div = document.createElement('div');
         div.className = 'summarizer-quote-item';
         div.innerHTML = `
+            <input type="checkbox" class="summarizer-quote-select" aria-label="Select quote">
             <input type="text" class="text_pole summarizer-quote-speaker" placeholder="Speaker" value="">
-            <button class="summarizer-quote-pin" title="Pin quote — always include in context">
+            <button class="summarizer-quote-pin" title="${pinQuoteTitle()}">
                 <i class="fa-solid fa-thumbtack"></i>
             </button>
             <textarea class="text_pole summarizer-quote-text" placeholder="Quote text" rows="2"></textarea>
             <input type="text" class="text_pole summarizer-quote-context" placeholder="Brief context" value="">
             <button class="summarizer-quote-delete menu_button" title="Delete quote"><i class="fa-solid fa-trash"></i></button>`;
         container.appendChild(div);
+        refreshSelection();
     });
 
     overlay.querySelector(containerSel).addEventListener('click', (e) => {
@@ -742,6 +853,7 @@ function setupQuoteHandlers(overlay, containerSel, addBtnSel, batchId = null) {
             if (container.children.length === 0) {
                 container.innerHTML = '<p class="summarizer-empty-quotes">No memorable quotes</p>';
             }
+            refreshSelection();
         }
 
         // Pin toggle handler
@@ -750,7 +862,7 @@ function setupQuoteHandlers(overlay, containerSel, addBtnSel, batchId = null) {
             const quoteItem = pinBtn.closest('.summarizer-quote-item');
             const isPinned = pinBtn.classList.toggle('pinned');
             quoteItem.classList.toggle('summarizer-quote-pinned', isPinned);
-            pinBtn.title = isPinned ? 'Unpin quote' : 'Pin quote — always include in context';
+            pinBtn.title = isPinned ? 'Unpin quote' : pinQuoteTitle();
 
             // If we have a batchId, persist the pin state immediately
             if (batchId) {
@@ -766,7 +878,7 @@ function setupQuoteHandlers(overlay, containerSel, addBtnSel, batchId = null) {
     });
 }
 
-function createModal(title, bodyHTML, buttons, extraClass = '') {
+export function createModal(title, bodyHTML, buttons, extraClass = '') {
     const overlay = document.createElement('div');
     overlay.className = 'summarizer-modal-overlay';
     const buttonsHTML = buttons.map(b => {

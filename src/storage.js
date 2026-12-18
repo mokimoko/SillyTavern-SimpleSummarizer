@@ -1,45 +1,64 @@
-/**
- * storage.js — Batch + comprehensive storage for Summarizer (standalone)
- *
- * Batch summaries: chat_metadata.summarizer (ST-native, no change)
- * Comprehensive summaries: archive_summarizer.json via fileStore.js
- *
- * Primary key is always chat filename.
- */
-import { chat_metadata, saveSettingsDebounced, characters, this_chid } from '../../../../../script.js';
-import { extension_settings, saveMetadataDebounced, getContext } from '../../../../extensions.js';
+/** Per-chat memory lives in chat metadata; comprehensive recaps use a shared library. */
+import { saveSettingsDebounced, characters, this_chid } from '../../../../../script.js';
+import { extension_settings, getContext } from '../../../../extensions.js';
 import { user_avatar } from '../../../../personas.js';
 import { power_user } from '../../../../power-user.js';
 import { tag_map } from '../../../../tags.js';
 import { getGroupInfo } from './utils.js';
 import {
     getBatchMemoryPolicy,
-    getKeywordMatches,
+    hasBackboneEligibilityChanged,
     isBackboneBatch,
+    needsBackboneReview,
     normalizeKeywords,
     normalizeKnowledge,
     normalizeRestriction,
     passesCharacterRestriction,
     passesKeywordActivation,
 } from './memoryPolicy.js';
-import { normalizeCharacterMemories } from './characterMemories.js';
+import { normalizeCharacterMemories, normalizeQuoteSpeaker } from './characterMemories.js';
+import { normalizeEmotionalMemories } from './emotionalMemory.js';
+import { rankBatchesForRecall } from './batchRecall.js';
+import { LORE_SCHEMA_VERSION, isNearDuplicateLore, loreSourceKey, normalizeLoreRecord, snapshotLoreForArchive } from './lore.js';
+import { evaluateLoreState, validateLoreResolutions } from './loreLifecycle.js';
 import {
     getSummary,
     setSummary,
     updateSummary,
     deleteSummary,
-    flushStore,
+    flushStore, getActiveArchive, getActiveArchiveId, isArchiveReady, loadChatArchive, saveChatArchive, sourceSignature, resolveArchiveReference, markSummaryNeedsReview,
 } from './fileStore.js';
 
 export const MODULE_NAME = 'summarizer';
 
 const logError = (...args) => console.error('[Summarizer]', ...args);
 const COMPREHENSIVE_CHANGED_EVENT = 'summarizer:comprehensive-changed';
+const pendingArchiveReviews = new Set();
 
 function notifyComprehensiveChanged() {
     if (typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         globalThis.dispatchEvent(new CustomEvent(COMPREHENSIVE_CHANGED_EVENT));
     }
+}
+
+/** A source correction invalidates the saved recap in this chat and in assigned archives. */
+function markComprehensiveForReview() {
+    const data = getActiveArchive()?.data;
+    if (!data || !getContext()?.chatId) return;
+    const chatFilename = getCurrentChatFilename();
+    const revision = (Number(data.correctionRevision) || 0) + 1;
+    data.correctionRevision = revision;
+    pendingArchiveReviews.add(chatFilename);
+    notifyComprehensiveChanged();
+    markSummaryNeedsReview(chatFilename, revision);
+}
+
+export function isArchivePendingReview(chatFilename) {
+    return pendingArchiveReviews.has(chatFilename);
+}
+
+export function getCorrectionRevision() {
+    return Number(getActiveArchive()?.data?.correctionRevision) || 0;
 }
 
 /**
@@ -95,8 +114,13 @@ export const default_settings = {
     // changing them never rewrites existing batch metadata.
     autoTagKeywords: false,
     autoCharacterMemories: true,
+    emotionalRecallEnabled: true,
     keywordActivatedByDefault: false,
     enableCharacterRestrictions: true,
+    loreEnabled: false,
+    autoLoreCapture: false,
+    loreBudgetTokens: 400,
+    sharedMemoryBudgetTokens: 0,
 
     // Prompt injection (placement is hardcoded in promptInjection.js)
     prompt: {
@@ -133,8 +157,7 @@ export function getComprehensiveLengthDescription() {
  * Get current chat filename
  */
 function getCurrentChatFilename() {
-    const context = getContext();
-    return context.chat_metadata?.file_name || `${context.chatId}.jsonl`;
+    return getActiveArchiveId();
 }
 
 /**
@@ -198,7 +221,7 @@ export function getCurrentChatMetadata() {
     return {
         character: characterMeta,
         persona: personaMeta,
-        chatCreated: context.chat_metadata?.create_date || Date.now(),
+        chatCreated: context.chatMetadata?.create_date || Date.now(),
     };
 }
 
@@ -265,108 +288,318 @@ export function setPromptSetting(key, value) {
 // Chat metadata (per-chat, batch data)
 // ============================================================
 
-function initChatMetadata() {
-    // Guard: don't write metadata if no chat is loaded yet
-    if (!chat_metadata || !getContext()?.chatId) return;
-
+export async function initializeChatArchive(force = false) {
+    if (isArchiveReady() && !force) return;
+    const archive = await loadChatArchive({ enabled: true, batches: [], loreRecords: [], loreSuppressed: [],
+        batchSize: getSetting('batchSize'), rotationOffset: 0, correctionRevision: 0,
+        contextArchives: { assigned: [], enabled: true, includeQuotes: false } });
+    if (!archive || !isArchiveReady()) return;
+    initChatMetadata();
     let changed = false;
-    if (!chat_metadata[MODULE_NAME]) {
-        chat_metadata[MODULE_NAME] = {
-            enabled: true,
-            batches: [],
-            batchSize: getSetting('batchSize'),
-            comprehensive: null,
-            rotationOffset: 0,
-            contextArchives: {
-                assigned: [],
-                enabled: true,
-                includeQuotes: false,
-            },
-        };
-        changed = true;
-    }
-    if (chat_metadata[MODULE_NAME].rotationOffset === undefined) {
-        chat_metadata[MODULE_NAME].rotationOffset = 0;
-        changed = true;
-    }
-    // Backfill contextArchives for chats created before this feature
-    if (!chat_metadata[MODULE_NAME].contextArchives) {
-        chat_metadata[MODULE_NAME].contextArchives = {
-            assigned: [],
-            enabled: true,
-            includeQuotes: false,
-        };
-        changed = true;
-    }
-    if (!Number.isInteger(chat_metadata[MODULE_NAME].batchSize)) {
-        const counts = new Map();
-        for (const batch of chat_metadata[MODULE_NAME].batches || []) {
-            if (batch?.type === 'history') continue;
-            const size = Number(batch?.endIndex) - Number(batch?.startIndex) + 1;
-            if (!Number.isInteger(size) || size < 1 || size > 20) continue;
-            counts.set(size, (counts.get(size) || 0) + 1);
+    // Older prompt examples put square brackets around generated speaker names.
+    for (const batch of archive.data.batches) {
+        if (batch.edited || !Array.isArray(batch.quotes)) continue;
+        for (const quote of batch.quotes) {
+            if (typeof quote?.speaker !== 'string' || !quote.speaker.startsWith('[')) continue;
+            const name = normalizeQuoteSpeaker(quote.speaker);
+            if (name === quote.speaker) continue;
+            quote.speaker = name;
+            changed = true;
         }
-        const inferred = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-        chat_metadata[MODULE_NAME].batchSize = inferred || getSetting('batchSize');
+    }
+    for (const assignment of archive.data.contextArchives.assigned) {
+        const id = await resolveArchiveReference(assignment.chatFilename);
+        if (!isArchiveReady() || getActiveArchive() !== archive) return;
+        if (id && id !== assignment.chatFilename) { assignment.chatFilename = id; changed = true; }
+    }
+    const sourcesChanged = checkBatchSources(archive);
+    if (changed || sourcesChanged) saveChatArchive();
+}
+
+function checkBatchSources(archive, afterDeletion = false) {
+    const messages = getContext().chat || [];
+    let changed = false;
+    let invalid = false;
+    for (const batch of archive.data.batches) {
+        if (batch.type === 'history') continue;
+        if (batch.dirty && archive.comprehensive && !archive.comprehensive.needsReview) invalid = true;
+        if (batch.dirty) continue;
+        const signature = sourceSignature(messages.slice(batch.startIndex, batch.endIndex + 1));
+        if (batch.endIndex >= messages.length || (batch.sourceSignature ? batch.sourceSignature !== signature : afterDeletion)) {
+            batch.dirty = true;
+            invalid = true;
+            changed = true;
+        } else if (!batch.sourceSignature) { batch.sourceSignature = signature; changed = true; }
+    }
+    if (invalid) { markComprehensiveForReview(); changed = true; }
+    else if (!archive.comprehensive?.needsReview) pendingArchiveReviews.delete(archive.id);
+    return changed;
+}
+
+function initChatMetadata() {
+    if (!isArchiveReady()) throw new Error('Chat memory is still loading.');
+    const data = getActiveArchive().data;
+    let changed = false;
+    if (!Array.isArray(data.batches)) { data.batches = []; changed = true; }
+    if (!data.contextArchives) {
+        data.contextArchives = { assigned: [], enabled: true, includeQuotes: false };
         changed = true;
     }
-    if (changed) saveMetadataDebounced();
+    if (!Number.isInteger(data.batchSize)) {
+        const counts = new Map();
+        for (const batch of data.batches) {
+            if (batch.type === 'history') continue;
+            const size = Number(batch.endIndex) - Number(batch.startIndex) + 1;
+            if (Number.isInteger(size) && size > 0 && size <= 20) counts.set(size, (counts.get(size) || 0) + 1);
+        }
+        data.batchSize = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] || getSetting('batchSize');
+        changed = true;
+    }
+    if (changed) saveChatArchive();
 }
 
 export function getChatMetadata() {
-    if (!chat_metadata || !getContext()?.chatId) return { enabled: false, batches: [], comprehensive: null, rotationOffset: 0 };
+    if (!isArchiveReady()) return { enabled: false, batches: [], comprehensive: null, rotationOffset: 0 };
     initChatMetadata();
-    return chat_metadata[MODULE_NAME];
+    return getActiveArchive().data;
 }
 
 export function isEnabled() {
-    if (!chat_metadata || !getContext()?.chatId) return false;
+    if (!isArchiveReady()) return false;
     initChatMetadata();
-    return chat_metadata[MODULE_NAME].enabled;
+    return getActiveArchive().data.enabled;
 }
 
 export function toggleEnabled(state = null) {
-    if (!chat_metadata || !getContext()?.chatId) return false;
+    if (!isArchiveReady()) return false;
     initChatMetadata();
     if (state === null) {
-        chat_metadata[MODULE_NAME].enabled = !chat_metadata[MODULE_NAME].enabled;
+        getActiveArchive().data.enabled = !getActiveArchive().data.enabled;
     } else {
-        chat_metadata[MODULE_NAME].enabled = state;
+        getActiveArchive().data.enabled = state;
     }
-    saveMetadataDebounced();
-    return chat_metadata[MODULE_NAME].enabled;
+    saveChatArchive();
+    return getActiveArchive().data.enabled;
 }
 
 // ============================================================
-// Batch CRUD (unchanged — lives in chat_metadata)
+// Batch CRUD
 // ============================================================
 
 export function getBatches() {
-    if (!chat_metadata || !getContext()?.chatId) return [];
+    if (!isArchiveReady()) return [];
     initChatMetadata();
-    return chat_metadata[MODULE_NAME].batches || [];
+    return getActiveArchive().data.batches || [];
+}
+
+export function getMemoryRevision() {
+    return getActiveArchive()?.envelope?.revision || 0;
+}
+
+// Lore is opt-in and per chat. Older chats stay untouched until a record is saved.
+export function getLoreRecords() {
+    if (!isArchiveReady()) return [];
+    initChatMetadata();
+    return getActiveArchive().data.loreRecords || [];
+}
+
+let loreStateCache = null;
+export function getLoreState() {
+    const records = getLoreRecords();
+    const data = getActiveArchive()?.data;
+    const revision = getMemoryRevision();
+    if (loreStateCache?.data === data && loreStateCache.records === records && loreStateCache.revision === revision) {
+        return loreStateCache.state;
+    }
+    const state = evaluateLoreState(records, getBatches());
+    loreStateCache = { data, records, revision, state };
+    return state;
+}
+
+export function saveLoreRecord(value) {
+    if (!isArchiveReady()) return null;
+    initChatMetadata();
+    const data = getActiveArchive().data;
+    data.loreRecords ||= [];
+    const record = normalizeLoreRecord(value);
+    if (!record.text) return null;
+    if (record.manuallyEdited) {
+        record.resolves = [];
+        record.evidence = [];
+    }
+    if (!record.id) record.id = `lore_${globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
+    const index = data.loreRecords.findIndex(item => item.id === record.id);
+    if (index >= 0) data.loreRecords[index] = record;
+    else data.loreRecords.push(record);
+    data.loreVersion = LORE_SCHEMA_VERSION;
+    markComprehensiveForReview();
+    saveChatArchive();
+    return record;
+}
+
+/** Import reviewed archive records in one metadata save. Existing edits stay untouched. */
+export function importLoreRecords(values) {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    const data = getActiveArchive().data;
+    data.loreRecords ||= [];
+    let added = 0;
+    for (const value of values || []) {
+        const record = normalizeLoreRecord(value);
+        if (!record.text || !record.importedFrom?.chatFilename || !record.importedFrom?.loreId) continue;
+        if (data.loreRecords.some(item => item.importedFrom?.chatFilename === record.importedFrom.chatFilename
+            && item.importedFrom?.loreId === record.importedFrom.loreId)) continue;
+        if (data.loreRecords.some(item => item.category === record.category
+            && item.status === record.status && item.anchor === record.anchor
+            && sameLoreKnowledge(item, record) && isNearDuplicateLore(item, record))) continue;
+        record.id = `lore_${globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
+        data.loreRecords.push(record);
+        added++;
+    }
+    if (added) {
+        data.loreVersion = LORE_SCHEMA_VERSION;
+        markComprehensiveForReview();
+        saveChatArchive();
+    }
+    return added;
+}
+
+export function deleteLoreRecords(ids) {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    const data = getActiveArchive().data;
+    const target = new Set(ids);
+    const before = data.loreRecords?.length || 0;
+    const removedRecords = (data.loreRecords || []).filter(item => target.has(item.id));
+    data.loreSuppressed ||= [];
+    for (const record of removedRecords) {
+        if (record.origin !== 'ai' || !record.sourceBatchId) continue;
+        const sourceKey = record.sourceKey || loreSourceKey(record.category, record.text);
+        if (!data.loreSuppressed.some(item => item.batchId === record.sourceBatchId && item.sourceKey === sourceKey)) {
+            data.loreSuppressed.push({
+                batchId: record.sourceBatchId,
+                startIndex: record.sourceStartIndex,
+                endIndex: record.sourceEndIndex,
+                sourceKey,
+            });
+        }
+    }
+    data.loreRecords = (data.loreRecords || []).filter(item => !target.has(item.id));
+    const removed = before - data.loreRecords.length;
+    if (removed) {
+        markComprehensiveForReview();
+        saveChatArchive();
+    }
+    return removed;
+}
+
+export function getSuppressedLoreCount() {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    return getActiveArchive().data.loreSuppressed?.length || 0;
+}
+
+export function clearSuppressedLore() {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    const data = getActiveArchive().data;
+    const count = data.loreSuppressed?.length || 0;
+    if (count) {
+        data.loreSuppressed = [];
+        saveChatArchive();
+    }
+    return count;
+}
+
+function loreKeyMatches(candidate, key) {
+    const separator = String(key || '').indexOf(':');
+    if (separator < 0) return false;
+    return isNearDuplicateLore(candidate, {
+        category: key.slice(0, separator),
+        text: key.slice(separator + 1),
+    });
+}
+
+function sameLoreKnowledge(first, second) {
+    const left = normalizeKnowledge(first.knowledge);
+    const right = normalizeKnowledge(second.knowledge);
+    return left.mode === right.mode
+        && left.characters.length === right.characters.length
+        && left.characters.every(card => right.characters.includes(card))
+        && left.names.length === right.names.length
+        && left.names.every(name => right.names.some(other => other.toLocaleLowerCase() === name.toLocaleLowerCase()));
+}
+
+/** Replace only untouched AI suggestions linked to this batch in one metadata write. */
+export function reconcileGeneratedLore(batch, candidates = [], resolutionCandidates = []) {
+    if (!isArchiveReady() || !batch?.id) return 0;
+    initChatMetadata();
+    const data = getActiveArchive().data;
+    const prior = data.loreRecords || [];
+    const linked = prior.filter(item => item.sourceBatchId === batch.id && item.origin === 'ai');
+    const replaceable = linked.filter(item => !item.manuallyEdited);
+    const kept = prior.filter(item => item.sourceBatchId !== batch.id || item.origin !== 'ai' || item.manuallyEdited);
+    const protectedRecords = kept.filter(item => item.sourceBatchId === batch.id);
+    const suppressed = (data.loreSuppressed || []).filter(item => item.batchId === batch.id
+        || (item.startIndex === batch.startIndex && item.endIndex === batch.endIndex));
+    const activeBatchIds = new Set((data.batches || []).filter(item => !item.dirty && !item.suppressed).map(item => item.id));
+    const added = [];
+    for (const candidate of candidates.slice(0, 3)) {
+        const sourceKey = loreSourceKey(candidate.category, candidate.text);
+        const resolves = validateLoreResolutions(candidate, resolutionCandidates, prior, data.batches || [], batch);
+        if (!candidate.text?.trim()) continue;
+        if (protectedRecords.some(item => isNearDuplicateLore(candidate, item)
+            || loreKeyMatches(candidate, item.sourceKey))) continue;
+        if (suppressed.some(item => loreKeyMatches(candidate, item.sourceKey))) continue;
+        if (added.some(item => sameLoreKnowledge(candidate, item) && isNearDuplicateLore(candidate, item))) continue;
+        if (!resolves.length && kept.some(item => isNearDuplicateLore(candidate, item)
+            && (!item.sourceBatchId || activeBatchIds.has(item.sourceBatchId))
+            && (item.origin !== 'ai' || (sameLoreKnowledge(candidate, item)
+                && item.status === candidate.status && item.anchor === candidate.anchor)))) continue;
+        const previous = replaceable.find(item => !added.some(record => record.id === item.id)
+            && (loreKeyMatches(candidate, item.sourceKey) || isNearDuplicateLore(candidate, item)));
+        const record = normalizeLoreRecord({
+            ...candidate,
+            resolves,
+            id: previous?.id || `lore_${globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`,
+            sourceBatchId: batch.id,
+            sourceStartIndex: batch.startIndex,
+            sourceEndIndex: batch.endIndex,
+            sourceKey,
+            origin: 'ai',
+            manuallyEdited: false,
+            editedAt: Date.now(),
+        });
+        added.push(record);
+    }
+    data.loreRecords = [...kept, ...added];
+    data.loreVersion = LORE_SCHEMA_VERSION;
+    if (JSON.stringify(prior) !== JSON.stringify(data.loreRecords)) markComprehensiveForReview();
+    saveChatArchive();
+    return added.length;
 }
 
 /** Batch size is stored per chat so changing the global default cannot overlap old ranges. */
 export function getBatchSize() {
     const fallback = Math.max(1, Math.min(20, Number.parseInt(getSetting('batchSize'), 10) || 6));
-    if (!chat_metadata || !getContext()?.chatId) return fallback;
+    if (!isArchiveReady()) return fallback;
     initChatMetadata();
-    return Math.max(1, Math.min(20, Number.parseInt(chat_metadata[MODULE_NAME].batchSize, 10) || fallback));
+    return Math.max(1, Math.min(20, Number.parseInt(getActiveArchive().data.batchSize, 10) || fallback));
 }
 
 export function setBatchSize(size, { clearExisting = false } = {}) {
     const normalized = Math.max(1, Math.min(20, Number.parseInt(size, 10) || 6));
     setSetting('batchSize', normalized);
-    if (!chat_metadata || !getContext()?.chatId) return normalized;
+    if (!isArchiveReady()) return normalized;
     initChatMetadata();
-    const meta = chat_metadata[MODULE_NAME];
+    const meta = getActiveArchive().data;
     meta.batchSize = normalized;
     if (clearExisting) {
         meta.batches = [];
         meta.rotationOffset = 0;
+        markComprehensiveForReview();
     }
-    saveMetadataDebounced();
+    saveChatArchive();
     return normalized;
 }
 
@@ -376,13 +609,10 @@ export function getBatch(batchId) {
 
 export function addBatch(batch) {
     initChatMetadata();
-    const batches = chat_metadata[MODULE_NAME].batches;
+    const batches = getActiveArchive().data.batches;
 
     if (!batch.id) {
-        const usedIds = new Set(batches.map(item => String(item.id)));
-        let nextId = 0;
-        while (usedIds.has(`batch_${nextId}`)) nextId++;
-        batch.id = `batch_${nextId}`;
+        batch.id = `batch_${globalThis.crypto?.randomUUID?.() || `${Date.now()}_${Math.random().toString(36).slice(2)}`}`;
     }
 
     const newBatch = {
@@ -390,6 +620,7 @@ export function addBatch(batch) {
         startIndex: batch.startIndex,
         endIndex: batch.endIndex,
         summary: batch.summary || '',
+        suppressed: batch.suppressed === true,
         quotes: batch.quotes || [],
         type: batch.type || 'regular',
         // Importance 1-10 (LLM-scored during summarization). Batches created
@@ -403,6 +634,8 @@ export function addBatch(batch) {
         keywordsManuallyEdited: batch.keywordsManuallyEdited === true,
         characterMemories: normalizeCharacterMemories(batch.characterMemories),
         characterMemoriesManuallyEdited: batch.characterMemoriesManuallyEdited === true,
+        emotionalMemories: normalizeEmotionalMemories(batch.emotionalMemories),
+        emotionalMemoriesManuallyEdited: batch.emotionalMemoriesManuallyEdited === true,
         keywordActivated: typeof batch.keywordActivated === 'boolean'
             ? batch.keywordActivated
             : getSetting('keywordActivatedByDefault') === true,
@@ -415,17 +648,19 @@ export function addBatch(batch) {
         edited: batch.edited || false,
         dirty: batch.dirty || false,
         generatedAt: batch.generatedAt || Date.now(),
+        sourceSignature: batch.sourceSignature || sourceSignature(getContext().chat.slice(batch.startIndex, batch.endIndex + 1)),
         lookBackBatches: batch.lookBackBatches || [],
     };
 
     batches.push(newBatch);
-    saveMetadataDebounced();
+    markComprehensiveForReview();
+    saveChatArchive();
     return newBatch;
 }
 
 export function updateBatch(batchId, updates) {
     initChatMetadata();
-    const batches = chat_metadata[MODULE_NAME].batches;
+    const batches = getActiveArchive().data.batches;
     const index = batches.findIndex(b => b.id === batchId);
     if (index === -1) {
         logError(`Batch ${batchId} not found`);
@@ -435,25 +670,78 @@ export function updateBatch(batchId, updates) {
     if (Object.prototype.hasOwnProperty.call(normalizedUpdates, 'characterMemories')) {
         normalizedUpdates.characterMemories = normalizeCharacterMemories(normalizedUpdates.characterMemories);
     }
-    batches[index] = { ...batches[index], ...normalizedUpdates };
-    saveMetadataDebounced();
+    if (Object.prototype.hasOwnProperty.call(normalizedUpdates, 'emotionalMemories')) {
+        normalizedUpdates.emotionalMemories = normalizeEmotionalMemories(normalizedUpdates.emotionalMemories);
+    }
+    if (normalizedUpdates.dirty === false) normalizedUpdates.sourceSignature = sourceSignature(getContext().chat.slice(batches[index].startIndex, batches[index].endIndex + 1));
+    const previous = batches[index];
+    const sourceFields = ['summary', 'quotes', 'characterMemories', 'knowledge', 'restriction', 'dirty', 'suppressed'];
+    const next = { ...previous, ...normalizedUpdates };
+    const sourceChanged = sourceFields.some(key => Object.prototype.hasOwnProperty.call(normalizedUpdates, key)
+        && JSON.stringify(previous[key]) !== JSON.stringify(normalizedUpdates[key]))
+        || hasBackboneEligibilityChanged(previous, next);
+    batches[index] = next;
+    if (sourceChanged) markComprehensiveForReview();
+    saveChatArchive();
     return batches[index];
 }
 
-export function deleteBatch(batchId) {
+export function deleteBatches(ids, { suppress = false } = {}) {
+    if (!isArchiveReady()) return 0;
     initChatMetadata();
-    const batches = chat_metadata[MODULE_NAME].batches;
-    const index = batches.findIndex(b => b.id === batchId);
-    if (index === -1) return false;
-    batches.splice(index, 1);
-    saveMetadataDebounced();
-    return true;
+    const batches = getActiveArchive().data.batches;
+    const selected = new Set(ids);
+    if (selected.size === 0) return 0;
+    const matches = batches.filter(batch => selected.has(batch.id));
+    if (!matches.length) return 0;
+    const removedById = new Map(matches.map(batch => [batch.id, batch]));
+    // Unedited AI suggestions are tied to the removed source. User edits stay
+    // visible but need explicit review before prompt recall resumes.
+    if (getActiveArchive().data.loreRecords) {
+        getActiveArchive().data.loreRecords = getActiveArchive().data.loreRecords.filter(record =>
+            !removedById.has(record.sourceBatchId) || record.origin !== 'ai' || record.manuallyEdited);
+        for (const record of getActiveArchive().data.loreRecords) {
+            if (removedById.has(record.sourceBatchId)) record.needsReview = true;
+        }
+    }
+    if (suppress) {
+        for (const batch of matches) {
+            batch.suppressed = true;
+            batch.summary = '';
+            batch.quotes = [];
+            batch.characterMemories = [];
+            batch.characterMemoriesManuallyEdited = false;
+            batch.emotionalMemories = [];
+            batch.emotionalMemoriesManuallyEdited = false;
+            batch.keywordsManuallyEdited = false;
+            batch.importanceManual = false;
+            batch.edited = false;
+            batch.dirty = false;
+        }
+    } else {
+        for (const entry of getActiveArchive().data.loreSuppressed || []) {
+            const source = removedById.get(entry.batchId);
+            if (source) {
+                entry.startIndex ??= source.startIndex;
+                entry.endIndex ??= source.endIndex;
+            }
+        }
+        getActiveArchive().data.batches = batches.filter(batch => !selected.has(batch.id));
+    }
+    markComprehensiveForReview();
+    saveChatArchive();
+    return matches.length;
+}
+
+export function deleteBatch(batchId) {
+    return deleteBatches([batchId]) > 0;
 }
 
 export function clearAllBatches() {
     initChatMetadata();
-    chat_metadata[MODULE_NAME].batches = [];
-    saveMetadataDebounced();
+    getActiveArchive().data.batches = [];
+    markComprehensiveForReview();
+    saveChatArchive();
 }
 
 export function markBatchDirty(batchId) {
@@ -469,22 +757,18 @@ export function markBatchRangeDirty(startIndex, endIndex) {
             marked++;
         }
     });
-    if (marked > 0) saveMetadataDebounced();
+    if (marked > 0) {
+        markComprehensiveForReview();
+        saveChatArchive();
+    }
     return marked;
 }
 
-/** Deletion shifts every later message index, so all following batches must be rebuilt. */
-export function markBatchesDirtyFrom(messageIndex) {
-    const batches = getBatches();
-    let marked = 0;
-    for (const batch of batches) {
-        if (!batch.dirty && batch.endIndex >= messageIndex) {
-            batch.dirty = true;
-            marked++;
-        }
-    }
-    if (marked > 0) saveMetadataDebounced();
-    return marked;
+export function reconcileDeletedMessages() {
+    const archive = getActiveArchive();
+    if (!archive || !checkBatchSources(archive, true)) return false;
+    saveChatArchive();
+    return true;
 }
 
 // ============================================================
@@ -518,41 +802,153 @@ export function toggleQuotePin(batchId, quoteIndex, characterMemoryId = null) {
 
     const quote = batch.quotes[quoteIndex];
     quote.pinned = !quote.pinned;
+    markComprehensiveForReview();
     updateBatch(batchId, { quotes: batch.quotes });
     return quote.pinned;
 }
 
+/** Apply cross-batch pinned quote changes in one chat metadata save. */
+export function updatePinnedQuotes(selections, { remove = false } = {}) {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    const targets = new Map();
+    for (const selection of selections || []) {
+        if (!selection?.batchId || !Number.isInteger(selection.quoteIndex) || selection.quoteIndex < 0) continue;
+        if (!targets.has(selection.batchId)) targets.set(selection.batchId, { public: new Set(), private: new Map() });
+        const target = targets.get(selection.batchId);
+        if (selection.characterMemoryId) {
+            if (!target.private.has(selection.characterMemoryId)) target.private.set(selection.characterMemoryId, new Set());
+            target.private.get(selection.characterMemoryId).add(selection.quoteIndex);
+        } else {
+            target.public.add(selection.quoteIndex);
+        }
+    }
+    let changed = 0;
+    for (const batch of getActiveArchive().data.batches || []) {
+        const target = targets.get(batch.id);
+        if (!target) continue;
+        if (target.public.size) {
+            const quotes = batch.quotes || [];
+            changed += [...target.public].filter(index => quotes[index]?.pinned).length;
+            if (remove) batch.quotes = quotes.filter((quote, index) => !target.public.has(index) || !quote.pinned);
+            else for (const index of target.public) if (quotes[index]?.pinned) quotes[index].pinned = false;
+        }
+        if (target.private.size) {
+            const memories = normalizeCharacterMemories(batch.characterMemories);
+            let privateChanged = 0;
+            for (const memory of memories) {
+                const indices = target.private.get(memory.id);
+                if (!indices) continue;
+                privateChanged += [...indices].filter(index => memory.quotes[index]?.pinned).length;
+                if (remove) memory.quotes = memory.quotes.filter((quote, index) => !indices.has(index) || !quote.pinned);
+                else for (const index of indices) if (memory.quotes[index]?.pinned) memory.quotes[index].pinned = false;
+            }
+            if (privateChanged) {
+                batch.characterMemories = memories;
+                batch.characterMemoriesManuallyEdited = true;
+                changed += privateChanged;
+            }
+        }
+    }
+    if (changed) {
+        markComprehensiveForReview();
+        saveChatArchive();
+    }
+    return changed;
+}
+
+/** Pin quotes across batches in one chat-archive save. */
+export function pinQuotes(selections) {
+    if (!isArchiveReady()) return 0;
+    initChatMetadata();
+    const targets = new Map();
+    for (const selection of selections || []) {
+        if (!selection?.batchId || !Number.isInteger(selection.quoteIndex) || selection.quoteIndex < 0) continue;
+        if (!targets.has(selection.batchId)) targets.set(selection.batchId, { public: new Set(), private: new Map() });
+        const target = targets.get(selection.batchId);
+        if (selection.characterMemoryId) {
+            if (!target.private.has(selection.characterMemoryId)) target.private.set(selection.characterMemoryId, new Set());
+            target.private.get(selection.characterMemoryId).add(selection.quoteIndex);
+        } else {
+            target.public.add(selection.quoteIndex);
+        }
+    }
+
+    let changed = 0;
+    for (const batch of getActiveArchive().data.batches || []) {
+        const target = targets.get(batch.id);
+        if (!target) continue;
+
+        for (const index of target.public) {
+            const quote = batch.quotes?.[index];
+            if (!quote || quote.pinned) continue;
+            quote.pinned = true;
+            changed++;
+        }
+
+        if (target.private.size) {
+            const memories = normalizeCharacterMemories(batch.characterMemories);
+            let privateChanged = false;
+            for (const memory of memories) {
+                const indices = target.private.get(memory.id);
+                if (!indices) continue;
+                for (const index of indices) {
+                    const quote = memory.quotes[index];
+                    if (!quote || quote.pinned) continue;
+                    quote.pinned = true;
+                    changed++;
+                    privateChanged = true;
+                }
+            }
+            if (privateChanged) {
+                batch.characterMemories = memories;
+                batch.characterMemoriesManuallyEdited = true;
+            }
+        }
+    }
+
+    if (changed) {
+        markComprehensiveForReview();
+        saveChatArchive();
+    }
+    return changed;
+}
+
 /**
- * Get all pinned quotes across all batches in the current chat.
- * Returns public and scoped quotes with enough ownership metadata to preserve delivery.
+ * Get every available quote across all batches in the current chat.
+ * Returns public and scoped quotes with enough ownership metadata to update them safely.
  */
-export function getPinnedQuotes() {
+function collectQuotes(pinnedOnly) {
     const batches = getBatches();
-    const pinned = [];
+    const quotes = [];
 
     batches.forEach((batch, batchIdx) => {
         (batch.quotes || []).forEach((quote, quoteIdx) => {
-            if (quote.pinned) {
-                pinned.push({
-                    speaker: quote.speaker,
-                    text: quote.text,
-                    context: quote.context || '',
-                    batchId: batch.id,
-                    batchIndex: batchIdx,
-                    quoteIndex: quoteIdx,
-                    startIndex: batch.startIndex ?? 0,
-                    characterMemoryId: null,
-                });
-            }
+            if (pinnedOnly && !quote.pinned) return;
+            quotes.push({
+                speaker: quote.speaker,
+                text: quote.text,
+                context: quote.context || '',
+                pinned: !!quote.pinned,
+                batchId: batch.id,
+                batchIndex: batchIdx,
+                quoteIndex: quoteIdx,
+                startIndex: batch.startIndex ?? 0,
+                characterMemoryId: null,
+            });
         });
 
+        if (pinnedOnly && !(Array.isArray(batch.characterMemories) && batch.characterMemories.some(
+            memory => Array.isArray(memory?.quotes) && memory.quotes.some(quote => quote?.pinned === true),
+        ))) return;
         normalizeCharacterMemories(batch.characterMemories).forEach((memory, memoryIdx) => {
             memory.quotes.forEach((quote, quoteIdx) => {
-                if (!quote.pinned) return;
-                pinned.push({
+                if (pinnedOnly && !quote.pinned) return;
+                quotes.push({
                     speaker: quote.speaker,
                     text: quote.text,
                     context: quote.context || '',
+                    pinned: !!quote.pinned,
                     batchId: batch.id,
                     batchIndex: batchIdx,
                     quoteIndex: quoteIdx,
@@ -565,14 +961,22 @@ export function getPinnedQuotes() {
         });
     });
 
-    // Keep pinned quotes in chronological order even if the batches array
+    // Keep quotes in chronological order even if the batches array
     // isn't strictly ordered (e.g. after regeneration). Sort by the batch's
     // message start index, then by quote position within the batch.
-    pinned.sort((a, b) => a.startIndex - b.startIndex
+    quotes.sort((a, b) => a.startIndex - b.startIndex
         || (a.characterMemoryIndex ?? -1) - (b.characterMemoryIndex ?? -1)
         || a.quoteIndex - b.quoteIndex);
 
-    return pinned;
+    return quotes;
+}
+
+export function getAllQuotes() {
+    return collectQuotes(false);
+}
+
+export function getPinnedQuotes() {
+    return collectQuotes(true);
 }
 
 /**
@@ -590,7 +994,7 @@ export function getPinnedQuoteCount() {
 /**
  * Get the comprehensive summary for the current chat
  */
-export async function getComprehensiveSummary() {
+export async function getComprehensiveSummary({ forEditing = false } = {}) {
     const chatFilename = getCurrentChatFilename();
 
     try {
@@ -599,7 +1003,8 @@ export async function getComprehensiveSummary() {
 
         return {
             text: data.text || '',
-            contextText: data.contextText || (data.memoryPolicyVersion ? '' : (data.text || '')),
+            contextText: !forEditing && needsBackboneReview(data) ? ''
+                : data.contextText || (data.memoryPolicyVersion ? '' : (data.text || '')),
             quotes: data.quotes || [],
             metadata: data.metadata || null,
             lastGenerated: data.lastGenerated || Date.now(),
@@ -609,6 +1014,8 @@ export async function getComprehensiveSummary() {
             backboneSignature: data.backboneSignature || '',
             archiveSignature: data.archiveSignature || '',
             memoryPolicyVersion: data.memoryPolicyVersion || 0,
+            correctionRevision: Number(data.correctionRevision) || 0,
+            needsReview: data.needsReview === true,
         };
     } catch (error) {
         logError('Failed to load comprehensive summary:', error);
@@ -620,6 +1027,7 @@ export async function getComprehensiveSummary() {
  * Set the comprehensive summary for the current chat
  */
 export async function setComprehensiveSummary(summaryData) {
+    const targetArchive = getActiveArchive();
     const chatFilename = getCurrentChatFilename();
     if (!chatFilename) {
         logError('No chat filename found, cannot save comprehensive summary');
@@ -629,9 +1037,11 @@ export async function setComprehensiveSummary(summaryData) {
     const summaryText = typeof summaryData === 'string' ? summaryData : summaryData.text;
     const quotes = typeof summaryData === 'object' && summaryData.quotes ? summaryData.quotes : [];
 
+    const sourceRevision = typeof summaryData === 'object' && Number.isInteger(summaryData.correctionRevision)
+        ? summaryData.correctionRevision : getCorrectionRevision();
     const summaryObject = {
         text: summaryText,
-        contextText: typeof summaryData === 'object' ? (summaryData.contextText || '') : summaryText,
+        contextText: typeof summaryData === 'object' ? (summaryData.contextText || '') : '',
         quotes,
         metadata: summaryData.metadata || null,
         lastGenerated: Date.now(),
@@ -640,14 +1050,22 @@ export async function setComprehensiveSummary(summaryData) {
         basedOnBackboneBatches: summaryData.basedOnBackboneBatches || getBackboneBatches().map(b => b.id),
         backboneSignature: summaryData.backboneSignature || getComprehensiveBackboneSignature(),
         archiveSignature: summaryData.archiveSignature || getComprehensiveArchiveSignature(),
-        memoryPolicyVersion: 1,
+        memoryPolicyVersion: 2,
+        correctionRevision: sourceRevision,
+        needsReview: sourceRevision !== getCorrectionRevision(),
+        loreSnapshot: snapshotLoreForArchive(getLoreRecords(), getBatches()),
     };
 
     try {
-        await setSummary(chatFilename, summaryObject);
-        await flushStore();
+        const savedSummary = await setSummary(chatFilename, summaryObject);
+        // setSummary may have waited for the file store to load. A correction
+        // during that wait must stay visible on the newly stored object.
+        if (sourceRevision !== Number(targetArchive.data.correctionRevision || 0)) markSummaryNeedsReview(chatFilename, targetArchive.data.correctionRevision);
+        await flushStore(chatFilename);
+        if (sourceRevision !== Number(targetArchive.data.correctionRevision || 0)) markSummaryNeedsReview(chatFilename, targetArchive.data.correctionRevision);
+        else if (!savedSummary.needsReview) pendingArchiveReviews.delete(chatFilename);
         notifyComprehensiveChanged();
-        return summaryObject;
+        return savedSummary;
     } catch (error) {
         logError('Failed to save comprehensive summary:', error);
         throw error;
@@ -662,7 +1080,7 @@ export async function updateComprehensiveSummary(updates) {
 
     try {
         const result = await updateSummary(chatFilename, updates);
-        if (result) await flushStore();
+        if (result) await flushStore(chatFilename);
         if (result) notifyComprehensiveChanged();
         return result;
     } catch (error) {
@@ -678,7 +1096,8 @@ export async function clearComprehensiveSummary() {
     const chatFilename = getCurrentChatFilename();
     try {
         await deleteSummary(chatFilename);
-        await flushStore();
+        await flushStore(chatFilename);
+        pendingArchiveReviews.delete(chatFilename);
         notifyComprehensiveChanged();
     } catch (error) {
         logError('Failed to clear comprehensive summary:', error);
@@ -688,11 +1107,15 @@ export async function clearComprehensiveSummary() {
 /**
  * Full reset — clear everything for the current chat
  */
-export function fullReset() {
+export async function fullReset() {
     initChatMetadata();
-    chat_metadata[MODULE_NAME] = {
+    const archive = getActiveArchive();
+    archive.data = {
         enabled: true,
         batches: [],
+        loreVersion: LORE_SCHEMA_VERSION,
+        loreRecords: [],
+        loreSuppressed: [],
         batchSize: getBatchSize(),
         comprehensive: null,
         rotationOffset: 0,
@@ -702,10 +1125,12 @@ export function fullReset() {
             includeQuotes: false,
         },
     };
-    saveMetadataDebounced();
+    saveChatArchive();
 
-    // Also clear the file-based comprehensive summary
-    clearComprehensiveSummary().catch(() => {});
+    await deleteSummary(archive.id);
+    pendingArchiveReviews.delete(archive.id);
+    notifyComprehensiveChanged();
+    await flushStore(archive.id);
 }
 
 // ============================================================
@@ -717,11 +1142,12 @@ export function getUnprocessedBatches(chatLength) {
     const batchSize = getBatchSize();
     const completeBatches = Math.floor(chatLength / batchSize);
     const unprocessed = [];
+    const batchesByRange = new Map(batches.map(batch => [`${batch.startIndex}:${batch.endIndex}`, batch]));
 
     for (let i = 0; i < completeBatches; i++) {
         const startIndex = i * batchSize;
         const endIndex = startIndex + batchSize - 1;
-        const existing = batches.find(b => b.startIndex === startIndex && b.endIndex === endIndex);
+        const existing = batchesByRange.get(`${startIndex}:${endIndex}`);
         if (!existing || existing.dirty) {
             unprocessed.push({
                 index: i,
@@ -738,11 +1164,8 @@ export function getUnprocessedBatches(chatLength) {
 
 function getRotationOffset() {
     initChatMetadata();
-    return chat_metadata[MODULE_NAME].rotationOffset || 0;
+    return getActiveArchive().data.rotationOffset || 0;
 }
-
-// Neutral importance for batches with no LLM score (pre-feature or garbled tag).
-const NEUTRAL_IMPORTANCE = 5;
 
 /** Resolve the current card audience, including ST tag IDs used by hard filters. */
 export function getCurrentMemoryAudience() {
@@ -785,7 +1208,7 @@ export function isBatchEligible(batch, queryText = '', {
     audience = getCurrentMemoryAudience(),
     restrictionsEnabled = getSetting('enableCharacterRestrictions') !== false,
 } = {}) {
-    if (!batch || batch.dirty || !batch.summary) return false;
+    if (!batch || batch.dirty || batch.suppressed || !batch.summary) return false;
     const restrictionPasses = passesCharacterRestriction(
         batch,
         audience,
@@ -797,7 +1220,7 @@ export function isBatchEligible(batch, queryText = '', {
 
 export function getBackboneBatches() {
     return getBatches()
-        .filter(batch => !batch.dirty && batch.summary && isBackboneBatch(batch))
+        .filter(batch => !batch.dirty && !batch.suppressed && batch.summary && isBackboneBatch(batch))
         .sort((a, b) => a.startIndex - b.startIndex);
 }
 
@@ -825,16 +1248,18 @@ export function getComprehensiveArchiveSignature() {
 }
 
 export function isComprehensiveContextCurrent(summary) {
-    if (!summary) return false;
-    if (summary.memoryPolicyVersion === 1) {
+    if (!summary || needsBackboneReview(summary) || summary.needsReview || pendingArchiveReviews.has(getCurrentChatFilename())
+        || Number(summary.correctionRevision || 0) !== getCorrectionRevision()) return false;
+    if (Number(summary.memoryPolicyVersion) >= 1) {
         return summary.backboneSignature === getComprehensiveBackboneSignature();
     }
-    return getBatches().every(isBackboneBatch);
+    return getBatches().every(batch => isBackboneBatch(batch) && !batch.characterMemories?.length);
 }
 
 export function isComprehensiveSummaryCurrent(summary) {
-    if (!summary) return false;
-    if (summary.memoryPolicyVersion === 1) {
+    if (!summary || summary.needsReview || pendingArchiveReviews.has(getCurrentChatFilename())
+        || Number(summary.correctionRevision || 0) !== getCorrectionRevision()) return false;
+    if (Number(summary.memoryPolicyVersion) >= 1) {
         return summary.backboneSignature === getComprehensiveBackboneSignature()
             && summary.archiveSignature === getComprehensiveArchiveSignature();
     }
@@ -843,69 +1268,8 @@ export function isComprehensiveSummaryCurrent(summary) {
     return getBatches().every(isBackboneBatch);
 }
 
-// Stopwords for the relevance signal — mirrors the RP-flavored stoplist Aether
-// uses, plus pronouns/fillers that add noise to token overlap. Kept local so
-// storage.js stays dependency-free.
-const _REL_STOP = new Set([
-    'the', 'a', 'an', 'and', 'or', 'but', 'of', 'to', 'in', 'on', 'at', 'is', 'are',
-    'was', 'were', 'be', 'been', 'it', 'its', 'with', 'for', 'as', 'that', 'this',
-    'she', 'he', 'they', 'her', 'his', 'their', 'you', 'your', 'i', 'my', 'we', 'him',
-    'them', 'had', 'has', 'have', 'not', 'no', 'so', 'if', 'then', 'than', 'from',
-    'by', 'about', 'into', 'out', 'up', 'down', 'over', 'after', 'before', 'when',
-    'while', 'who', 'what', 'which', 'there', 'here', 'him', 'said', 'says',
-]);
-
-function _relTokens(text) {
-    const out = new Set();
-    for (const m of String(text || '').toLowerCase().matchAll(/[a-z0-9']+/g)) {
-        const t = m[0];
-        if (t.length > 1 && !_REL_STOP.has(t)) out.add(t);
-    }
-    return out;
-}
-
-/**
- * IDF-weighted token overlap between a query and each candidate summary
- * (Aether's "_bm25ish", trimmed). Rare shared words count more than common
- * ones; returns a raw score per candidate (higher = more related to the query).
- * Pure and deterministic — no scale normalization needed, callers only rank.
- */
-function _relevanceScores(queryText, candidates) {
-    const q = _relTokens(queryText);
-    if (q.size === 0 || candidates.length === 0) return candidates.map(() => 0);
-    const docs = candidates.map(b => _relTokens(b.summary));
-    const df = new Map();
-    for (const d of docs) {
-        for (const t of q) if (d.has(t)) df.set(t, (df.get(t) || 0) + 1);
-    }
-    const n = docs.length;
-    return docs.map(d => {
-        let s = 0;
-        for (const t of q) if (d.has(t)) s += Math.log(1 + n / (1 + df.get(t)));
-        return s;
-    });
-}
-
-/**
- * Select which batch summaries to inject.
- *
- * First N (opening) and last N (immediate context) batches are always kept, as
- * before. The remaining "middle" pool — previously chosen by a blind rotating
- * stride — is now RANKED so the batches most worth showing win the limited slots:
- *   1. importance  (LLM-scored 1-10; unscored batches treated as neutral 5)
- *   2. relevance   (IDF token overlap with the current scene = last few messages)
- *   3. rotation    (the original offset stride, as a final tiebreaker so that
- *                   equally-unremarkable batches still cycle over time)
- *
- * Net effect: a pivotal batch (a reveal, a death) stops rotating out of context,
- * ties break toward whatever relates to what's happening right now, and when
- * every signal is flat the behavior degrades gracefully to the old rotation.
- *
- * @param {number} chatLength
- * @param {string} [queryText] recent-scene text for the relevance signal; when
- *        omitted, relevance contributes 0 and selection is importance-then-rotation.
- */
-export function getBatchesToInject(chatLength, queryText = '') {
+/** Keep configured opening/recent windows, then rank the eligible middle pool. */
+export function getBatchesToInject(chatLength, queryText = '', sceneQuery) {
     const batches = getBatches();
     const maxSummaries = getSetting('maxSummariesInContext');
     const alwaysFirst = getSetting('alwaysKeepFirstNBatches');
@@ -914,8 +1278,13 @@ export function getBatchesToInject(chatLength, queryText = '') {
     // Sort chronologically so "first N" / "last N" are actually earliest / latest
     const audience = getCurrentMemoryAudience();
     const restrictionsEnabled = getSetting('enableCharacterRestrictions') !== false;
+    const seenIds = new Set();
     const validBatches = batches
-        .filter(batch => isBatchEligible(batch, queryText, { audience, restrictionsEnabled }))
+        .filter(batch => {
+            if (!isBatchEligible(batch, queryText, { audience, restrictionsEnabled }) || seenIds.has(batch.id)) return false;
+            seenIds.add(batch.id);
+            return true;
+        })
         .sort((a, b) => a.startIndex - b.startIndex);
 
     if (validBatches.length <= maxSummaries) return validBatches;
@@ -940,35 +1309,8 @@ export function getBatchesToInject(chatLength, queryText = '') {
         return [...firstN, ...middleBatches, ...lastN];
     }
 
-    // Score the middle pool. Rotation is folded in as a tiny per-candidate
-    // tiebreaker: the original stride pattern decides order only when importance
-    // and relevance are identical, preserving the "cycle over time" behavior for
-    // flat/unremarkable stretches without ever overriding a real signal.
-    // Chat length provides a stable, write-free rotation phase. The same scene
-    // always produces the same selection, while new messages naturally cycle ties.
     const offset = getRotationOffset() + chatLength;
-    const rel = _relevanceScores(queryText, middleBatches);
-    const scored = middleBatches.map((batch, i) => {
-        const imp = (typeof batch.importance === 'number') ? batch.importance : NEUTRAL_IMPORTANCE;
-        const policy = getBatchMemoryPolicy(batch);
-        const keywordMatches = policy.keywordActivated
-            ? getKeywordMatches(policy.keywords, queryText).length
-            : 0;
-        // Deterministic rotation phase in [0,1): batches whose position aligns
-        // with the current offset sort slightly earlier this pass, next pass a
-        // different set does. Scaled tiny so it never outweighs imp/rel.
-        const rotationTie = ((i + offset) % middleBatches.length) / middleBatches.length;
-        return { batch, imp, keywordMatches, rel: rel[i], rotationTie, idx: i };
-    });
-
-    scored.sort((a, b) =>
-        (b.keywordMatches - a.keywordMatches) || // 1. actively triggered memories
-        (b.imp - a.imp) ||                       // 2. importance, high first
-        (b.rel - a.rel) ||                       // 3. relevance to current scene
-        (a.rotationTie - b.rotationTie)          // 4. rotation stride
-    );
-
-    const selected = scored.slice(0, remaining).map(s => s.batch);
+    const selected = rankBatchesForRecall(middleBatches, queryText, offset, { sceneQuery, slotCount: remaining }).slice(0, remaining);
     selected.sort((a, b) => a.startIndex - b.startIndex);  // re-chronologize for display
     return [...firstN, ...selected, ...lastN];
 }
@@ -983,8 +1325,9 @@ export function getMessageExclusionCount(chatLength) {
     // Don't exclude anything until chat reaches the threshold
     if (chatLength < threshold) return 0;
 
-    // Only exclude messages that are actually covered by summarized batches
-    const summarized = getBatches().filter(b => b.summary && !b.dirty);
+    // A deliberately suppressed range is covered too: its old raw messages
+    // should not re-enter the prompt once trimming begins.
+    const summarized = getBatches().filter(b => !b.dirty && (b.summary || b.suppressed));
     if (summarized.length === 0) return 0;
 
     // Sort by startIndex and find contiguous coverage from the start of chat
@@ -1000,10 +1343,6 @@ export function getMessageExclusionCount(chatLength) {
 
     if (coveredUpTo === 0) return 0;
 
-    // Always keep at least the last 10 messages, even if they've been batched
-    const MIN_KEEP = 10;
-    const maxExclude = Math.max(0, chatLength - MIN_KEEP);
-    const excludeCount = Math.min(coveredUpTo, maxExclude);
-
-    return excludeCount;
+    // The interceptor applies the recent-message floor to the filtered prompt.
+    return Math.min(coveredUpTo, chatLength);
 }
